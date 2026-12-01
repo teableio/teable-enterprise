@@ -476,7 +476,7 @@ jobs:
           kubectl annotate deployment "teable-${INSTANCE_NAME}" --overwrite \
             "teable.io/deployed-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           if [ "${ENABLE_TRACING}" != "true" ]; then
-            kubectl delete deployment,service,ingress "teable-${INSTANCE_NAME}-jaeger" --ignore-not-found
+            kubectl delete deployment,service,ingress,httproute "teable-${INSTANCE_NAME}-jaeger" --ignore-not-found
           fi
           rm -f "${RUNNER_TEMP}/preview.yaml" "${RUNNER_TEMP}/preview.json" "${RUNNER_TEMP}/live.json" \
             "${RUNNER_TEMP}/apply.err"
