@@ -164,7 +164,8 @@ jobs:
             [ -n "${instance}" ] || continue
             selector="teable.io/preview-instance=${instance}"
             echo "Deleting ${instance} (${reason})"
-            if ! kubectl delete deployment,statefulset,service,ingress,secret,job,configmap -l "${selector}" \
+            # httproute: see preview-ack-cleanup.yml (T8839).
+            if ! kubectl delete deployment,statefulset,service,ingress,httproute,secret,job,configmap -l "${selector}" \
               --ignore-not-found --wait=true --timeout=180s </dev/null; then
               echo "::warning::failed to delete ${instance}"
               failures=$((failures + 1))

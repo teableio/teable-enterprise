@@ -65,7 +65,9 @@ jobs:
               continue
             fi
             echo "deleting ${instance}"
-            kubectl delete deployment,statefulset,service,ingress,secret,job -l "${selector}" --ignore-not-found --wait=true --timeout=180s
+            # httproute: the preview cluster's entry is moving from ingress-nginx to Envoy Gateway
+            # (T8839); while both run, a preview has an Ingress and an HTTPRoute per host.
+            kubectl delete deployment,statefulset,service,ingress,httproute,secret,job -l "${selector}" --ignore-not-found --wait=true --timeout=180s
             # The StatefulSet deletes its PVC (whenDeleted: Delete); this catches leftovers.
             kubectl delete pvc -l "${selector}" --ignore-not-found --wait=false
             deleted="${deleted} ${kind}"
