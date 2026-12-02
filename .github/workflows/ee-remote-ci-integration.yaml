@@ -51,6 +51,9 @@ jobs:
             shard: 1/2
           - database-type: postgres-ee
             shard: 2/2
+          # The single-spec gates of postgres-ee.integration.test, kept off its two edition shards.
+          - database-type: postgres-ee-gates
+            shard: 1/1
           - database-type: postgres-community
             shard: 1/4
           - database-type: postgres-community
@@ -145,6 +148,12 @@ jobs:
           mkdir -p "$LOG_DIR"
           SLUG="${{ matrix.e2e.database-type }}-$(echo '${{ matrix.e2e.shard }}' | tr '/' '-')"
           echo "SLUG=$SLUG" >> "$GITHUB_ENV"
+          # Rollout guard: a checkout from before the gates row has no such target and
+          # still runs those gates on the postgres-ee shards, so this row has nothing to do.
+          if [ "${{ matrix.e2e.database-type }}" = "postgres-ee-gates" ] && ! grep -q '^postgres-ee-gates\.integration\.test:' Makefile; then
+            echo "postgres-ee-gates.integration.test is not in this checkout; skipping" | tee "$LOG_DIR/integration-$SLUG.log"
+            exit 0
+          fi
           status=0
           {
             echo "=== make ${{ matrix.e2e.database-type }}.integration.test (shard ${{ matrix.e2e.shard }}) ==="
