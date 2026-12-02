@@ -53,7 +53,7 @@ jobs:
             shard: 2/2
           # The single-spec gates of postgres-ee.integration.test, kept off its two edition shards.
           - database-type: postgres-ee-gates
-            shard: 1/1
+            shard: gates
           - database-type: postgres-community
             shard: 1/4
           - database-type: postgres-community
@@ -92,18 +92,44 @@ jobs:
           token: ${{ steps.ee-token.outputs.token }}
           persist-credentials: false
 
+      # Rollout guard for the postgres-ee-gates row. A checkout from before that row still pins
+      # the single-spec gates to the postgres-ee shards: skip the row there, before installing.
+      # Fail closed otherwise, so a renamed or missing target cannot skip the gates silently.
+      # Remove once no open PR predates postgres-ee-gates.integration.test.
+      - name: 🧭 Resolve postgres-ee-gates scope
+        id: scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "${{ matrix.e2e.database-type }}" = "postgres-ee-gates" ] && ! grep -q '^postgres-ee-gates\.integration\.test:' Makefile; then
+            if grep -qF '[ -z "$$VITEST_SHARD" ] || [ "$$VITEST_SHARD" = "2/2" ]' Makefile && grep -qF '$(MAKE) mcp-native-query.test' Makefile; then
+              run=false
+              mkdir -p "$LOG_DIR"
+              echo "Legacy checkout: its single-spec gates run on the postgres-ee shards; nothing to run in this row." \
+                | tee "$LOG_DIR/integration-postgres-ee-gates-gates.log"
+            else
+              echo "::error::Makefile has neither postgres-ee-gates.integration.test nor the legacy shard-pinned gates."
+              exit 1
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
       - name: 🟢 Use Node.js 24.22.2
+        if: steps.scope.outputs.run == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 24.22.2
 
       - name: 📥 Monorepo install
+        if: steps.scope.outputs.run == 'true'
         uses: ./.github/actions/pnpm-install
 
       # prisma generate costs ~40s per schema; the generated clients only change
       # with the schemas or the prisma version, so cache them across runs.
       - name: ♻️ Restore generated prisma clients
         id: prisma-clients
+        if: steps.scope.outputs.run == 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -115,7 +141,7 @@ jobs:
       # fixture. A newer client is not guaranteed to restore into an older server,
       # so select matching PostgreSQL 15 tools instead of the runner default.
       - name: 🧰 Install PostgreSQL 15 client tools for BYODB copy tests
-        if: matrix.e2e.database-type == 'postgres-community-unit' || matrix.e2e.database-type == 'postgres-community-split'
+        if: steps.scope.outputs.run == 'true' && (matrix.e2e.database-type == 'postgres-community-unit' || matrix.e2e.database-type == 'postgres-community-split')
         shell: bash
         run: |
           set -euo pipefail
@@ -133,6 +159,7 @@ jobs:
           /usr/lib/postgresql/15/bin/psql --version | grep -Eq '^psql \(PostgreSQL\) 15\.'
 
       - name: 🧪 Run Tests
+        if: steps.scope.outputs.run == 'true'
         env:
           VITEST_MAX_THREADS: 2
           VITEST_MIN_THREADS: 1
@@ -148,12 +175,6 @@ jobs:
           mkdir -p "$LOG_DIR"
           SLUG="${{ matrix.e2e.database-type }}-$(echo '${{ matrix.e2e.shard }}' | tr '/' '-')"
           echo "SLUG=$SLUG" >> "$GITHUB_ENV"
-          # Rollout guard: a checkout from before the gates row has no such target and
-          # still runs those gates on the postgres-ee shards, so this row has nothing to do.
-          if [ "${{ matrix.e2e.database-type }}" = "postgres-ee-gates" ] && ! grep -q '^postgres-ee-gates\.integration\.test:' Makefile; then
-            echo "postgres-ee-gates.integration.test is not in this checkout; skipping" | tee "$LOG_DIR/integration-$SLUG.log"
-            exit 0
-          fi
           status=0
           {
             echo "=== make ${{ matrix.e2e.database-type }}.integration.test (shard ${{ matrix.e2e.shard }}) ==="
