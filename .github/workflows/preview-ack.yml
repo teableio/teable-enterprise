@@ -220,9 +220,14 @@ jobs:
           provenance: false
 
       # ghcr only, also when deploying: relay-to-acr takes the images on to ACR.
+      # The app keeps reading the cache but no longer writes it. Preview builds cache
+      # only the final stage, whose steps follow the per-commit BUILD_VERSION and
+      # GIT_COMMIT_SHA args, so no app build hit it, while exporting it held the job
+      # 4-18 minutes after the image was pushed. The sandbox image hits its cache.
       - name: 📦 Build and push
         env:
           PREVIEW_PUSH_REGISTRIES: ghcr.io
+          PREVIEW_CACHE_EXPORT: ${{ matrix.component == 'app' && 'false' || 'true' }}
           DOCKERFILE: dockers/teable/${{ matrix.file }}
           TAGS: ${{ steps.meta.outputs.tags }}
           EDITION_ARG: ${{ steps.image.outputs.edition_arg }}
