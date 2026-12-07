@@ -171,10 +171,13 @@ jobs:
             type=raw,value=alpha-pr-${{ env.PR_NUMBER }}
             type=raw,value=${{ steps.get_sha.outputs.sha }}
 
+      # Leave the builder in place at the end of the job: removing it took 2.5-4 minutes,
+      # and the GitHub-hosted runner is discarded right after anyway.
       - name: ⚙️ Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
         with:
           driver: docker-container
+          cleanup: false
 
       - name: ⚙️ Expose GitHub runtime for Buildx cache
         uses: crazy-max/ghaction-github-runtime@v3
