@@ -14,6 +14,11 @@ name: Preview PR (CN test cluster)
 # Cluster access: GitHub OIDC -> RAM role teable-cn-test-github-deploy (trusts this
 # repository's main only) -> short-lived kubeconfig limited to the preview namespace.
 #
+# Images: build-push pushes them to ghcr only; relay-to-acr then copies them to Aliyun
+# ACR (Shenzhen), where the cluster pulls from, through the Hong Kong relay
+# (.github/scripts/acr-relay-copy.sh). Both roles trust this repository's main only,
+# so a workflow_dispatch from another ref fails at the copy.
+#
 # Triggers: the label events from teable-ee's preview-trigger.yml (preview-cloud /
 # preview-ee when the label is added, *-update on every push and on the tracing label;
 # preview-*-build sends skip_deploy) and workflow_dispatch for manual (re)deploys.
@@ -55,7 +60,6 @@ env:
   PR_REF: ${{ inputs.ref || github.event.client_payload.ref }}
   EDITION: ${{ inputs.edition || (startsWith(github.event.action, 'preview-ee') && 'ee' || 'cloud') }}
   TOOLING_REF: ${{ inputs.tooling_ref || 'develop' }}
-  SKIP_DEPLOY: ${{ github.event.client_payload.skip_deploy == true || github.event.client_payload.skip_deploy == 'true' }}
   ACR: registry.cn-shenzhen.aliyuncs.com/teable
 
 jobs:
@@ -85,7 +89,8 @@ jobs:
           gh api "repos/teableio/teable-ee/issues/${PR_NUMBER}/comments" \
             -f body="🚀 Your ${EDITION} preview is being built and deployed to the CN test cluster. [Progress](${RUN_URL})"
 
-  # Runs the PR's own build script: no cluster credentials and no id-token here.
+  # Runs the PR's own build script: no cluster credentials, no ACR credential and no
+  # id-token here.
   build-push:
     runs-on: ubuntu-latest
     # The workflow default is no permissions; this job pushes the preview
@@ -142,13 +147,6 @@ jobs:
             ee) echo "edition_arg=EE" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      - name: Login to Ali container registry
-        uses: docker/login-action@v3
-        with:
-          registry: registry.cn-shenzhen.aliyuncs.com
-          username: ${{ vars.ALI_DOCKER_USERNAME }}
-          password: ${{ secrets.ALI_DOCKER_PASSWORD }}
-
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -168,7 +166,6 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: |
-            registry.cn-shenzhen.aliyuncs.com/teable/${{ steps.image.outputs.name }}
             ghcr.io/teableio/${{ steps.image.outputs.name }}
           tags: |
             type=raw,value=alpha-pr-${{ env.PR_NUMBER }}
@@ -219,9 +216,10 @@ jobs:
           push: true
           provenance: false
 
+      # ghcr only, also when deploying: relay-to-acr takes the images on to ACR.
       - name: 📦 Build and push
         env:
-          PREVIEW_PUSH_REGISTRIES: ${{ env.SKIP_DEPLOY == 'true' && 'registry.cn-shenzhen.aliyuncs.com,ghcr.io' || '' }}
+          PREVIEW_PUSH_REGISTRIES: ghcr.io
           DOCKERFILE: dockers/teable/${{ matrix.file }}
           TAGS: ${{ steps.meta.outputs.tags }}
           EDITION_ARG: ${{ steps.image.outputs.edition_arg }}
@@ -236,8 +234,55 @@ jobs:
               --platform="linux/amd64" \
               --push
 
-  notify-skip-deploy:
+  # A runner pushing to ACR Shenzhen crosses the border, where one connection often gets
+  # ~200 KB/s: the app image took 50-60 minutes to push, once 5 hours. The relay in
+  # Aliyun Hong Kong copies it from ghcr in a few minutes. A job of its own: build-push
+  # runs the PR's code, and the GITHUB_TOKEN handed to the relay here can only read
+  # packages.
+  relay-to-acr:
     needs: [build-push]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    strategy:
+      matrix:
+        component: [app, sandbox, sandbox-agent]
+    env:
+      SHA: ${{ needs.build-push.outputs.sha }}
+      COMPONENT: ${{ matrix.component }}
+      # Same relay and role as sync-aliyun.yaml.
+      ACR_RELAY_INSTANCE_ID: ${{ vars.ACR_RELAY_INSTANCE_ID || 'i-j6cgf1dhj2eq8ue1rogk' }}
+      ALIYUN_ROLE_ARN: ${{ vars.ACR_RELAY_ROLE_ARN || 'acs:ram::1145786521954482:role/acr-relay-hk-github' }}
+      ALIYUN_OIDC_PROVIDER_ARN: ${{ vars.ACR_RELAY_OIDC_PROVIDER_ARN || 'acs:ram::1145786521954482:oidc-provider/github-actions' }}
+    steps:
+      - name: Checkout relay scripts
+        uses: actions/checkout@v4
+
+      - name: Get Aliyun STS credentials for the relay
+        run: bash .github/scripts/aliyun-oidc-login.sh
+
+      # The sha tag first; the PR tag then finds every layer already in ACR.
+      - name: Copy images to ACR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid sha: ${SHA}"; exit 1; }
+          [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::invalid pr_number"; exit 1; }
+          case "${COMPONENT}" in
+            app) name="teable-${EDITION}-preview" ;;
+            *) name="teable-${COMPONENT}-${EDITION}-preview" ;;
+          esac
+          for tag in "${SHA}" "alpha-pr-${PR_NUMBER}"; do
+            bash .github/scripts/acr-relay-copy.sh \
+              "ghcr.io/teableio/${name}:${tag}" "${ACR}/${name}:${tag}" amd64 "${GHCR_TOKEN}"
+          done
+
+  notify-skip-deploy:
+    needs: [build-push, relay-to-acr]
     if: github.event.client_payload.skip_deploy == true || github.event.client_payload.skip_deploy == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -261,7 +306,7 @@ jobs:
             -f body="📦 Images built and pushed, deploy skipped. Image tags: alpha-pr-${PR_NUMBER}, ${SHA}"
 
   deploy:
-    needs: [build-push]
+    needs: [build-push, relay-to-acr]
     if: github.event.client_payload.skip_deploy != true && github.event.client_payload.skip_deploy != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
