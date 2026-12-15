@@ -1,0 +1,45 @@
+name: Notify regional production release
+run-name: Regional release notice · ${{ github.event.workflow_run.id || inputs.source_run }}
+on:
+  workflow_run:
+    workflows: ["Manual ECS Deploy (Verify)", "Manual ACK CN Deploy"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: 'Successful production deployment run ID, for one missing notice'
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  id-token: write
+
+concurrency:
+  group: regional-notice-${{ github.event.workflow_run.id || inputs.source_run }}
+  cancel-in-progress: false
+
+jobs:
+  announce:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      # Use the trusted default branch, never a source workflow's checkout or artifacts.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify deployment and send one Feishu card
+        env:
+          SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
+          GH_TOKEN: ${{ github.token }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.LARK_BOT_URL }}
+        run: python3 .github/scripts/pm_release_notice.py

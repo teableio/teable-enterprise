@@ -25,6 +25,9 @@ FIELDS = {
     "artifactDone": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "IMAGE_TAG"],
     "artifactFailed": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "IMAGE_TAG"],
     "probe": [],
+    "noticeClaim": ["SOURCE_RUN"],
+    "noticeSent": ["SOURCE_RUN"],
+    "noticeRejected": ["SOURCE_RUN"],
 }
 
 
@@ -59,6 +62,7 @@ def send(action):
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print("record_id=" + record, file=out)
     print("Project Management acknowledged " + action)
+    return result
 
 
 if __name__ == "__main__":
