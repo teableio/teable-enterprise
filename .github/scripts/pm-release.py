@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
 ENDPOINT = "https://web--pm.teable.site/release-api/receipt"
@@ -40,10 +40,11 @@ def send(action):
     url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
     url += ("&" if "?" in url else "?") + urlencode({"audience": audience})
     auth = "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
-    with urlopen(Request(url, headers={"Authorization": auth}), timeout=15) as response:
+    with urlopen(Request(url, headers={"Authorization": auth, "User-Agent": "Teable-Release-Actions/1"}), timeout=15) as response:
         token = json.load(response)["value"]
     request = Request(ENDPOINT, data=body, headers={
-        "Content-Type": "application/json", "X-Release-Identity": token,
+        "Content-Type": "application/json", "Accept": "application/json",
+        "User-Agent": "Teable-Release-Actions/1", "X-Release-Identity": token,
     })
     with urlopen(request, timeout=25) as response:
         if response.url != ENDPOINT:
@@ -64,4 +65,7 @@ if __name__ == "__main__":
     try:
         send(sys.argv[1])
     except HTTPError as exc:
-        sys.exit(f"Project Management rejected {sys.argv[1]} (HTTP {exc.code})")
+        host = urlparse(exc.url).hostname
+        kind = exc.headers.get_content_type()
+        trace = exc.headers.get("cf-ray", "-")
+        sys.exit(f"{host} rejected {sys.argv[1]} (HTTP {exc.code}, {kind}, trace {trace})")
