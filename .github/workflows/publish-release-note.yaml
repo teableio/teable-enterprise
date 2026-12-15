@@ -1,17 +1,13 @@
 name: Publish Release Note
 
-# The single exit through which a reviewed release note reaches the public.
-# Triggered by the Teable Releases table automation AFTER the releaser has
-# confirmed the "我已 Review" dialog on the DeployAI button. Order matters:
-#
+# Project Management supplies the reviewed release notes. Promotion is
+# always tied to the selected immutable build, including for a single region.
 #   1. promote-ee  — the self-host images (teable/teable-ee + sandbox +
 #      agent) become official on ghcr/dockerhub/aliyun FIRST, so nobody
 #      reads an announcement for an image tag that does not exist yet.
 #      (The cloud production deploy runs in parallel from its own
 #      dispatch; the self-host announcement does not depend on it.)
-#   2. publish     — publishes the reviewed release note supplied by the
-#      Release Publisher. Manual/repository replays can fall back to the
-#      selected record's "Release note" field for backward compatibility:
+#   2. publish the supplied notes
 #        - GitHub Release on teableio/teable (markdown, make_latest)
 #        - ghcr version descriptions for teable/teable-ee (a stable link to
 #          the matching GitHub Release via an index annotation re-stamp)
@@ -32,14 +28,17 @@ on:
         required: true
         type: string
       record_id:
-        description: 'Releases table record id used for backward-compatible note lookup'
+        description: 'Project Management build ID'
         required: true
         type: string
       release_note:
         description: 'Reviewed English release note; keeps the source Release record unchanged'
-        required: false
-        default: ''
+        required: true
         type: string
+      publish_lock_id:
+        description: 'Production request in Project Management'
+        type: string
+        required: false
       dry_run:
         description: 'Print what would be published without writing anywhere'
         required: false
@@ -51,12 +50,30 @@ on:
 env:
   RELEASE_ID: ${{ github.event.client_payload.release_id || inputs.release_id }}
   RECORD_ID: ${{ github.event.client_payload.record_id || inputs.record_id }}
+  RELEASE_RECORD_ID: ${{ github.event.client_payload.record_id || inputs.record_id }}
+  PUBLISH_LOCK_ID: ${{ github.event.client_payload.publish_lock_id || inputs.publish_lock_id }}
+  IMAGE_TAG: ${{ github.event.client_payload.release_id || inputs.release_id }}
   OSS_REPO: teableio/teable
-  RELEASES_TABLE: tblAhVLOxNtvkaF1ii5
 
 jobs:
-  promote-ee:
+  check-request:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check approved version and note
+        env:
+          RELEASE_NOTE: ${{ github.event.client_payload.release_note || inputs.release_note }}
+        run: python3 .github/scripts/pm-release.py artifactCheck
+
+  promote-ee:
+    needs: check-request
+    if: ${{ (github.event.client_payload.release_note || inputs.release_note) && !(github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
     uses: ./.github/workflows/promote-latest-ee.yaml
     with:
       release_id: ${{ github.event.client_payload.release_id || inputs.release_id }}
@@ -65,7 +82,7 @@ jobs:
   publish:
     needs: promote-ee
     # skipped promote == dry_run rehearsal; anything else requires success.
-    if: always() && (needs.promote-ee.result == 'success' || needs.promote-ee.result == 'skipped')
+    if: always() && (needs.promote-ee.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.dry_run))
     runs-on: ubuntu-latest
     steps:
       - name: Resolve dry-run mode
@@ -80,23 +97,11 @@ jobs:
 
       - name: Resolve the reviewed release note
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           INPUT_RELEASE_NOTE: ${{ github.event.client_payload.release_note || inputs.release_note }}
         run: |
           set -euo pipefail
-          if [ -n "$INPUT_RELEASE_NOTE" ]; then
-            printf '%s\n' "$INPUT_RELEASE_NOTE" > note.md
-          else
-            curl -fsS -H "Authorization: Bearer ${TEABLE_API_TOKEN}" \
-              "https://app.teable.ai/api/table/${RELEASES_TABLE}/record/${RECORD_ID}?fieldKeyType=name" \
-              > record.json
-            jq -r '.fields["Release note"] // empty' record.json > note.md
-          fi
-
-          if [ ! -s note.md ]; then
-            echo "::error::No reviewed release note was supplied or found on ${RECORD_ID}"
-            exit 1
-          fi
+          : "${INPUT_RELEASE_NOTE:?Reviewed release note is required}"
+          printf '%s\n' "$INPUT_RELEASE_NOTE" > note.md
 
           # Plain-text rendition for ghcr/Docker Hub: drop markdown weight,
           # keep it a bare line list.
@@ -243,6 +248,22 @@ jobs:
                   "https://hub.docker.com/v2/repositories/teableio/${repo}/" >/dev/null
             echo "Updated docker.io/teableio/${repo} overview"
           done
+
+  record-result:
+    needs: [check-request, promote-ee, publish]
+    if: always() && needs.check-request.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record promotion and publication outcome
+        env:
+          EVENT: ${{ needs.promote-ee.result == 'success' && needs.publish.result == 'success' && 'artifactDone' || 'artifactFailed' }}
+        run: python3 .github/scripts/pm-release.py "$EVENT"
 
   notify-failure:
     needs: [promote-ee, publish]

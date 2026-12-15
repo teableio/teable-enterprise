@@ -74,8 +74,6 @@ on:
         description: 'Deployed image tag'
         value: ${{ jobs.prepare.outputs.image_tag }}
     secrets:
-      TEABLE_API_TOKEN:
-        required: false
       LARK_BOT_URL:
         required: false
 
@@ -469,35 +467,27 @@ jobs:
           fi
 
   notify:
+    permissions:
+      contents: read
+      id-token: write
     name: Record Deployment in Teable
     needs: [prepare, deploy-eks]
     if: always()
     runs-on: ubuntu-latest
 
     steps:
-      - name: Update Staging Status in Releases table
+      - uses: actions/checkout@v4
+        if: inputs.release_record_id != ''
+        with:
+          persist-credentials: false
+
+      - name: Record staging outcome
         if: inputs.release_record_id != ''
         env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
           RECORD_ID: ${{ inputs.release_record_id }}
           DEPLOY_RESULT: ${{ (needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true') && 'Deployed' || 'Failed' }}
-        run: |
-          echo "Updating record $RECORD_ID Staging Status to $DEPLOY_RESULT"
-          update_payload=$(jq -n \
-            --arg status "$DEPLOY_RESULT" \
-            '{
-              "fieldKeyType": "id",
-              "typecast": true,
-              "record": {
-                "fields": {
-                  "fldDTDMmcyJ7jmn6YsH": $status
-                }
-              }
-            }')
-          curl -s -o /dev/null -w "Update HTTP %{http_code}\n" -X PATCH \
-            "https://app.teable.ai/api/table/tblAhVLOxNtvkaF1ii5/record/${RECORD_ID}" \
-            -H 'Authorization: Bearer ${{ secrets.TEABLE_API_TOKEN }}' \
-            -H 'Content-Type: application/json' \
-            -d "$update_payload"
+        run: python3 .github/scripts/pm-release.py staging
 
       - name: Send Feishu staging deploy notification
         env:

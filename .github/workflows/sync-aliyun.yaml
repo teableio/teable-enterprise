@@ -37,8 +37,6 @@ on:
     secrets:
       ALI_DOCKER_PASSWORD:
         required: true
-      TEABLE_API_TOKEN:
-        required: false
 
 env:
   SRC_REGISTRY: ghcr.io/teableio
@@ -69,11 +67,10 @@ jobs:
       - name: Revalidate publishing lock
         if: inputs.release_record_id != '' && inputs.publish_lock_id != '' && inputs.publish_target != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: ${{ inputs.publish_target }}
-        run: bash .github/scripts/validate-teable-publish-lock.sh
+        run: python3 .github/scripts/pm-release.py validate
 
       - name: Get Aliyun STS credentials for the relay
         run: bash .github/scripts/aliyun-oidc-login.sh

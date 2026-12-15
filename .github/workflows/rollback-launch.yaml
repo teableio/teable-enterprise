@@ -29,6 +29,9 @@ on:
 
 jobs:
   validate-lock:
+    permissions:
+      contents: read
+      id-token: write
     name: Validate Launch rollback lock
     runs-on: ubuntu-latest
     steps:
@@ -37,18 +40,21 @@ jobs:
 
       - name: Validate rollback request
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           SOURCE_LAUNCH_ID: ${{ inputs.source_launch_id }}
           ROLLBACK_LOCK_ID: ${{ inputs.rollback_lock_id }}
           REGION: ${{ inputs.region }}
           IMAGE_TAG: ${{ inputs.image_tag }}
-        run: bash .github/scripts/validate-teable-rollback.sh
+        run: python3 .github/scripts/pm-release.py rollbackCheck
 
   # Tags before release 2026-08-03 (teable-ee#2823) have no in-process BYODB
   # migration worker, and the standalone worker deployments no longer exist —
   # rolling back past that point leaves BYODB migration jobs queued with no
   # consumer (harmless, resumes on roll-forward).
   deploy-ai:
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     name: Roll back teable.ai Cloud
     needs: validate-lock
     if: inputs.region == 'teable.ai'
@@ -113,6 +119,9 @@ jobs:
           exit 1
 
   record-rollback:
+    permissions:
+      contents: read
+      id-token: write
     name: Record successful rollback Launch
     needs: [validate-lock, deploy-ai, deploy-cn, promote-ee]
     if: >-
@@ -128,15 +137,17 @@ jobs:
 
       - name: Create Rollback Launch and release lock
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           SOURCE_LAUNCH_ID: ${{ inputs.source_launch_id }}
           ROLLBACK_LOCK_ID: ${{ inputs.rollback_lock_id }}
           REGION: ${{ inputs.region }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           TRIGGER: ${{ inputs.trigger }}
-        run: bash .github/scripts/complete-teable-rollback.sh
+        run: python3 .github/scripts/pm-release.py rollbackDone
 
   notify-failure:
+    permissions:
+      contents: read
+      id-token: write
     name: Report rollback failure
     needs: [validate-lock, deploy-ai, deploy-cn, promote-ee, record-rollback]
     if: >-
@@ -155,11 +166,10 @@ jobs:
       - name: Preserve failed rollback lock
         if: needs.validate-lock.result == 'success'
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           SOURCE_LAUNCH_ID: ${{ inputs.source_launch_id }}
           ROLLBACK_LOCK_ID: ${{ inputs.rollback_lock_id }}
           ERROR_SUMMARY: 'Cloud deployment, EE latest promotion, or Launch recording failed'
-        run: bash .github/scripts/mark-teable-rollback-failed.sh
+        run: python3 .github/scripts/pm-release.py rollbackFailed
 
       - name: Send Feishu failure notification
         env:

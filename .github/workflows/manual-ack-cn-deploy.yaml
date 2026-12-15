@@ -124,8 +124,6 @@ on:
         description: 'Deployed image tag'
         value: ${{ jobs.deploy.outputs.image_tag }}
     secrets:
-      TEABLE_API_TOKEN:
-        required: false
       LARK_BOT_URL:
         required: false
       # Used by stamp-ghcr and ensure-aliyun to check which tags are already
@@ -158,9 +156,18 @@ env:
 # mutate images or production must also revalidate the lock in its own steps.
 jobs:
   validate-publish-lock:
+    permissions:
+      contents: read
+      id-token: write
     name: Validate teable.cn publishing lock
     runs-on: ubuntu-latest
     steps:
+      - name: Require a tracked production request
+        if: github.event_name == 'workflow_dispatch' && !endsWith(github.workflow_ref, '/rollback-launch.yaml@refs/heads/main') && (inputs.record_launch == false || inputs.release_record_id == '' || inputs.publish_lock_id == '')
+        run: |
+          echo "::error::Start this deployment in Project Management."
+          exit 1
+
       - name: Checkout lock validation script
         if: inputs.record_launch != false && inputs.release_record_id != '' && inputs.publish_lock_id != ''
         uses: actions/checkout@v4
@@ -168,11 +175,11 @@ jobs:
       - name: Validate publishing lock
         if: inputs.record_launch != false && inputs.release_record_id != '' && inputs.publish_lock_id != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-        run: bash .github/scripts/validate-teable-publish-lock.sh
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: python3 .github/scripts/pm-release.py validate
 
   # teable.cn deploys official release.<id> tags from Aliyun, but Aliyun
   # only receives images at release time (manual-ecs-deploy's sync-aliyun).
@@ -195,6 +202,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
+      id-token: write
       contents: read
       packages: write
     steps:
@@ -205,11 +213,11 @@ jobs:
       - name: Revalidate teable.cn publishing lock
         if: inputs.record_launch != false && inputs.release_record_id != '' && inputs.publish_lock_id != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-        run: bash .github/scripts/validate-teable-publish-lock.sh
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: python3 .github/scripts/pm-release.py validate
 
       - name: Install skopeo
         run: |
@@ -299,11 +307,11 @@ jobs:
       - name: Revalidate teable.cn publishing lock
         if: inputs.record_launch != false && inputs.release_record_id != '' && inputs.publish_lock_id != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-        run: bash .github/scripts/validate-teable-publish-lock.sh
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: python3 .github/scripts/pm-release.py validate
 
       - name: Get Aliyun STS credentials for the relay
         env:
@@ -409,11 +417,11 @@ jobs:
       - name: Revalidate teable.cn publishing lock
         if: inputs.record_launch != false && inputs.release_record_id != '' && inputs.publish_lock_id != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-        run: bash .github/scripts/validate-teable-publish-lock.sh
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: python3 .github/scripts/pm-release.py validate
 
       - name: Login to Aliyun container registry
         uses: docker/login-action@v3
@@ -601,11 +609,11 @@ jobs:
       - name: Revalidate teable.cn publishing lock
         if: inputs.record_launch != false && inputs.release_record_id != '' && inputs.publish_lock_id != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-        run: bash .github/scripts/validate-teable-publish-lock.sh
+          IMAGE_TAG: ${{ inputs.image_tag }}
+        run: python3 .github/scripts/pm-release.py validate
 
       - name: Record start time
         id: start_time
@@ -738,6 +746,9 @@ jobs:
           exit "$bad"
 
   notify:
+    permissions:
+      contents: read
+      id-token: write
     name: Record teable.cn Launch
     needs: deploy
     if: inputs.record_launch != false
@@ -750,7 +761,6 @@ jobs:
 
       - name: Create teable.cn Launch
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           REGION: teable.cn
           IMAGE_TAG: ${{ inputs.image_tag }}
           TRIGGER: ${{ inputs.trigger || github.actor }}
@@ -760,9 +770,12 @@ jobs:
           REFINED_CHANGELOG: ${{ inputs.refined_changelog }}
           REFINED_CHANGELOG_ZH: ${{ inputs.refined_changelog_zh }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
-        run: bash .github/scripts/record-teable-launch.sh
+        run: python3 .github/scripts/pm-release.py launch
 
   finalize-release:
+    permissions:
+      contents: read
+      id-token: write
     name: Finalize Release publishing progress
     needs: notify
     if: >-
@@ -781,14 +794,16 @@ jobs:
 
       - name: Record teable.cn completion
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           RELATED_RELEASE_RECORD_IDS: ${{ inputs.related_release_record_ids }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-        run: bash .github/scripts/finalize-teable-release.sh
+        run: python3 .github/scripts/pm-release.py finalize
 
   notify-failure:
+    permissions:
+      contents: read
+      id-token: write
     name: Report teable.cn deploy failure
     needs: [validate-publish-lock, stamp-ghcr, ensure-aliyun, patch-cdn, deploy, notify, finalize-release]
     if: >-
@@ -820,7 +835,6 @@ jobs:
       - name: Settle teable.cn publishing target
         if: inputs.release_record_id != '' && inputs.publish_lock_id != ''
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
           RELATED_RELEASE_RECORD_IDS: ${{ inputs.related_release_record_ids }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
@@ -830,9 +844,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ "$TARGET_RESULT" = "success" ]; then
-            bash .github/scripts/finalize-teable-release.sh
+            python3 .github/scripts/pm-release.py finalize
           else
-            bash .github/scripts/mark-teable-release-failed.sh
+            python3 .github/scripts/pm-release.py failed
           fi
 
       - name: Send Feishu failure notification

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Send one immutable delivery event, attested by this Actions job."""
+import hashlib
+import json
+import os
+import sys
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+ENDPOINT = "https://web--pm.teable.site/release-api/receipt"
+PROTOCOL = "pm-release-v1"
+FIELDS = {
+    "build": ["TAG", "EDITION", "COMMIT_MESSAGE", "COMMIT", "AUTHOR", "PR"],
+    "built": ["RECORD_ID", "EDITION", "STATUS", "START_TIME"],
+    "staging": ["RECORD_ID", "DEPLOY_RESULT", "IMAGE_TAG"],
+    "validate": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "TARGET", "IMAGE_TAG"],
+    "launch": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "REGION", "IMAGE_TAG"],
+    "finalize": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "TARGET"],
+    "failed": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "TARGET"],
+    "rollbackCheck": ["SOURCE_LAUNCH_ID", "ROLLBACK_LOCK_ID", "REGION", "IMAGE_TAG"],
+    "rollbackDone": ["SOURCE_LAUNCH_ID", "ROLLBACK_LOCK_ID", "REGION", "IMAGE_TAG"],
+    "rollbackFailed": ["SOURCE_LAUNCH_ID", "ROLLBACK_LOCK_ID"],
+    "artifactCheck": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "IMAGE_TAG", "RELEASE_NOTE"],
+    "artifactDone": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "IMAGE_TAG"],
+    "artifactFailed": ["RELEASE_RECORD_ID", "PUBLISH_LOCK_ID", "IMAGE_TAG"],
+    "probe": [],
+}
+
+
+def payload(action, env):
+    fields = {field: env.get(field, "") for field in FIELDS[action]}
+    return json.dumps(dict(event=action, **fields), ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def send(action):
+    body = payload(action, os.environ)
+    # Bind the short-lived attestation to these exact bytes. Never log the JWT.
+    audience = PROTOCOL + ":" + hashlib.sha256(body).hexdigest()
+    url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+    url += ("&" if "?" in url else "?") + urlencode({"audience": audience})
+    auth = "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+    with urlopen(Request(url, headers={"Authorization": auth}), timeout=15) as response:
+        token = json.load(response)["value"]
+    request = Request(ENDPOINT, data=body, headers={
+        "Content-Type": "application/json", "X-Release-Identity": token,
+    })
+    with urlopen(request, timeout=25) as response:
+        if response.url != ENDPOINT:
+            raise RuntimeError("Unexpected receipt redirect")
+        result = json.load(response)
+    if result.get("protocol") != PROTOCOL or result.get("event") != action:
+        raise RuntimeError("This endpoint did not acknowledge the event")
+    if action in ("build", "built"):
+        record = str(result["id"])
+        if not record.isdecimal() or int(record) < 1:
+            raise ValueError("Missing build ID")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            print("record_id=" + record, file=out)
+    print("Project Management acknowledged " + action)
+
+
+if __name__ == "__main__":
+    try:
+        send(sys.argv[1])
+    except HTTPError as exc:
+        sys.exit(f"Project Management rejected {sys.argv[1]} (HTTP {exc.code})")

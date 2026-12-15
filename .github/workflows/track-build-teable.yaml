@@ -25,7 +25,7 @@ on:
         required: false
         type: string
       release_id:
-        description: 'Optional precomputed release id'
+        description: 'Immutable ID from the unified build (create only)'
         required: false
         type: string
     outputs:
@@ -39,8 +39,6 @@ on:
         description: 'The start timestamp'
         value: ${{ jobs.track.outputs.start_time }}
     secrets:
-      TEABLE_API_TOKEN:
-        required: true
       RCI_APP_ID:
         required: true
       RCI_APP_PRIVATE_KEY:
@@ -48,10 +46,13 @@ on:
 
 jobs:
   track:
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     outputs:
       record_id: ${{ steps.create_record.outputs.record_id || steps.update_record.outputs.record_id }}
-      version_tag: ${{ steps.generate_version.outputs.version_tag }}
+      version_tag: ${{ steps.create_record.outputs.version_tag }}
       start_time: ${{ steps.record_time.outputs.start_time }}
     
     steps:
@@ -76,196 +77,33 @@ jobs:
           repository: teableio/teable-ee
           token: ${{ steps.ee_token.outputs.token }}
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Check out the tracking client
+        uses: actions/checkout@v4
         with:
-          node-version: 24.22.2
+          path: .delivery
+          persist-credentials: false
 
-      - name: Generate version tag
-        id: generate_version
-        run: |
-          if [ -n "${{ inputs.release_id }}" ]; then
-            version_tag="${{ inputs.release_id }}"
-          else
-            release_timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-            release_timestamp_tag=$(printf '%s' "$release_timestamp" | tr ':' '-')
-            release_sequence="${{ github.run_number || 1 }}"
-            version_tag="release.${release_timestamp_tag}.${release_sequence}"
-          fi
-
-          echo "version_tag=${version_tag}" >> $GITHUB_OUTPUT
-          echo "Generated version tag: ${version_tag}"
-
-      - name: Get commit info
-        id: get_ee_commit
-        run: |
-          commit_sha=$(git rev-parse HEAD)
-          commit_subject=$(git log -1 --pretty=format:'%s')
-          commit_message=$(git log -1 --pretty=format:'%B')
-          commit_author=$(git log -1 --pretty=format:'%an')
-          output_delimiter="COMMIT_MESSAGE_$(date +%s%N)"
-          
-          echo "sha=${commit_sha}" >> $GITHUB_OUTPUT
-          echo "subject=${commit_subject}" >> $GITHUB_OUTPUT
-          {
-            echo "message<<${output_delimiter}"
-            printf '%s\n' "$commit_message"
-            echo "${output_delimiter}"
-          } >> "$GITHUB_OUTPUT"
-          echo "author=${commit_author}" >> $GITHUB_OUTPUT
-
-      - name: Extract PR number
-        id: extract_pr
-        run: |
-          commit_message="${{ steps.get_ee_commit.outputs.subject }}"
-          # Try to extract PR number from commit message
-          # Support format 1: (#456)
-          # Support format 2: Merge pull request #735 from ...
-          pr_number=$(echo "$commit_message" | grep -oP '\(#\K\d+(?=\))' || echo "$commit_message" | grep -oP '(?<=pull request #)\d+' || echo "")
-          echo "pr_number=${pr_number}" >> $GITHUB_OUTPUT
-          echo "Extracted PR number: ${pr_number}"
-
-      - name: Create Teable record
-        if: inputs.action == 'create'
+      - name: Create build record
         id: create_record
+        if: inputs.action == 'create'
         env:
-          TAG: ${{ steps.generate_version.outputs.version_tag }}
-          STATUS: ${{ inputs.status }}
+          TAG: ${{ inputs.release_id }}
           EDITION: ${{ inputs.edition }}
-          COMMIT_MESSAGE: ${{ steps.get_ee_commit.outputs.message }}
-          COMMIT: ${{ steps.get_ee_commit.outputs.sha }}
-          AUTHOR: ${{ steps.get_ee_commit.outputs.author }}
-          PR: ${{ steps.extract_pr.outputs.pr_number }}
-          RUNS: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          # Build JSON payload using jq to properly escape special characters
-          payload=$(jq -n \
-            --arg tag "$TAG" \
-            --arg status "$STATUS" \
-            --arg edition "$EDITION" \
-            --arg commit_message "$COMMIT_MESSAGE" \
-            --arg commit "$COMMIT" \
-            --arg author "$AUTHOR" \
-            --arg pr "$PR" \
-            --arg runs "$RUNS" \
-            '{
-              "fieldKeyType": "dbFieldName",
-              "typecast": true,
-              "records": [
-                {
-                  "fields": {
-                    "tag": $tag,
-                    "status": $status,
-                    "edition": $edition,
-                    "commit_message": $commit_message,
-                    "commit": $commit,
-                    "author": $author,
-                    "pull_request": $pr,
-                    "runs": $runs
-                  }
-                }
-              ]
-            }')
-          
-          response_file=$(mktemp)
+          set -euo pipefail
+          export COMMIT_MESSAGE="$(git log -1 --pretty=format:'%B')"
+          export COMMIT="$(git rev-parse HEAD)"
+          export AUTHOR="$(git log -1 --pretty=format:'%an')"
+          export PR="$(git log -1 --pretty=format:'%s' | sed -nE 's/.*[(]#([0-9]+)[)].*/\1/p')"
+          python3 .delivery/.github/scripts/pm-release.py build
+          echo "version_tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          # Make the API call and capture both response and HTTP status code
-          set +e
-          http_code=$(curl -s -w "%{http_code}" -o "$response_file" -X POST 'https://app.teable.ai/api/table/tblAhVLOxNtvkaF1ii5/record' \
-            -H 'Authorization: Bearer ${{ secrets.TEABLE_API_TOKEN }}' \
-            -H 'Content-Type: application/json' \
-            -d "$payload")
-          curl_exit_code=$?
-          set -e
-          
-          response=$(cat "$response_file" 2>/dev/null || echo "")
-          echo "Response: $response"
-          echo "HTTP Status Code: $http_code"
-          
-          # A tracking record that silently fails to land leaves the release
-          # invisible in the table — fail the job so it shows up red.
-          if [ "$curl_exit_code" -ne 0 ]; then
-            echo "::error title=Teable tracking create failed::curl exited with code $curl_exit_code"
-            exit 1
-          elif [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
-            # Extract record ID from response
-            record_id=$(echo "$response" | jq -r '.records[0].id')
-            echo "record_id=${record_id}" >> $GITHUB_OUTPUT
-            echo "Created record with ID: ${record_id}"
-          else
-            echo "::error title=Teable tracking create failed::API request failed with status code $http_code"
-            echo "Response: $response"
-            exit 1
-          fi
-
-      - name: Calculate duration
-        if: inputs.action == 'update'
-        id: calc_duration
-        run: |
-          end_time=$(date +%s)
-          start_time=${{ inputs.start_time }}
-          duration=$((end_time - start_time))
-          # Convert to minutes
-          duration_minutes=$((duration / 60))
-          echo "duration=${duration_minutes}" >> $GITHUB_OUTPUT
-          echo "Duration: ${duration_minutes} minutes"
-
-      - name: Update Teable record
-        if: inputs.action == 'update'
+      - name: Record final build status
         id: update_record
+        if: inputs.action == 'update'
         env:
-          STATUS: ${{ inputs.status }}
-          DURATION: ${{ steps.calc_duration.outputs.duration }}
           RECORD_ID: ${{ inputs.record_id }}
-        run: |
-          if [ -z "$RECORD_ID" ]; then
-            echo "::warning title=Teable tracking update skipped::record_id is empty, skipping update"
-            echo "record_id=" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-
-          # Build JSON payload using jq to properly escape special characters
-          payload=$(jq -n \
-            --arg status "$STATUS" \
-            --argjson duration "$DURATION" \
-            '{
-              "fieldKeyType": "dbFieldName",
-              "typecast": true,
-              "record": {
-                "fields": {
-                  "status": $status,
-                  "duration": $duration
-                }
-              }
-            }')
-          
-          response_file=$(mktemp)
-
-          # Make the API call and capture both response and HTTP status code
-          set +e
-          http_code=$(curl -s -w "%{http_code}" -o "$response_file" -X PATCH "https://app.teable.ai/api/table/tblAhVLOxNtvkaF1ii5/record/$RECORD_ID" \
-            -H 'Authorization: Bearer ${{ secrets.TEABLE_API_TOKEN }}' \
-            -H 'Content-Type: application/json' \
-            -d "$payload")
-          curl_exit_code=$?
-          set -e
-          
-          response=$(cat "$response_file" 2>/dev/null || echo "")
-          echo "Response: $response"
-          echo "HTTP Status Code: $http_code"
-          
-          # A final status that silently fails to land strands the record in
-          # "Building" and suppresses the build-notification automation (this
-          # exact failure shipped "Cancelled" for three days while the Status
-          # field had no such option) — fail the job so it shows up red.
-          if [ "$curl_exit_code" -ne 0 ]; then
-            echo "::error title=Teable tracking update failed::curl exited with code $curl_exit_code"
-            exit 1
-          elif [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
-            echo "record_id=$RECORD_ID" >> $GITHUB_OUTPUT
-            echo "Updated record $RECORD_ID with status: $STATUS"
-          else
-            echo "::error title=Teable tracking update failed::API request failed with status code $http_code"
-            echo "Response: $response"
-            exit 1
-          fi
+          STATUS: ${{ inputs.status }}
+          START_TIME: ${{ inputs.start_time }}
+          EDITION: ${{ inputs.edition }}
+        run: python3 .delivery/.github/scripts/pm-release.py built

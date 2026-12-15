@@ -186,6 +186,9 @@ jobs:
           echo "Release id: $RELEASE_ID (mode=$MODE)"
 
   track-start-ee:
+    permissions:
+      contents: read
+      id-token: write
     needs: prepare-release
     if: needs.prepare-release.outputs.mode == 'release'
     uses: ./.github/workflows/track-build-teable.yaml
@@ -195,11 +198,13 @@ jobs:
       status: Building
       release_id: ${{ needs.prepare-release.outputs.release_id }}
     secrets:
-      TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
       RCI_APP_ID: ${{ secrets.RCI_APP_ID }}
       RCI_APP_PRIVATE_KEY: ${{ secrets.RCI_APP_PRIVATE_KEY }}
 
   track-start-cloud:
+    permissions:
+      contents: read
+      id-token: write
     needs: prepare-release
     if: needs.prepare-release.outputs.mode == 'release'
     uses: ./.github/workflows/track-build-teable.yaml
@@ -209,7 +214,6 @@ jobs:
       status: Building
       release_id: ${{ needs.prepare-release.outputs.release_id }}
     secrets:
-      TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
       RCI_APP_ID: ${{ secrets.RCI_APP_ID }}
       RCI_APP_PRIVATE_KEY: ${{ secrets.RCI_APP_PRIVATE_KEY }}
 
@@ -956,6 +960,9 @@ jobs:
           fi
 
   track-complete-ee:
+    permissions:
+      contents: read
+      id-token: write
     needs: [prepare-release, track-start-ee, determine-status]
     if: always() && needs.prepare-release.outputs.mode == 'release' && needs.track-start-ee.result == 'success'
     uses: ./.github/workflows/track-build-teable.yaml
@@ -966,11 +973,13 @@ jobs:
       status: ${{ needs.determine-status.outputs.status }}
       start_time: ${{ needs.track-start-ee.outputs.start_time }}
     secrets:
-      TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
       RCI_APP_ID: ${{ secrets.RCI_APP_ID }}
       RCI_APP_PRIVATE_KEY: ${{ secrets.RCI_APP_PRIVATE_KEY }}
 
   track-complete-cloud:
+    permissions:
+      contents: read
+      id-token: write
     needs: [prepare-release, track-start-cloud, determine-status]
     if: always() && needs.prepare-release.outputs.mode == 'release' && needs.track-start-cloud.result == 'success'
     uses: ./.github/workflows/track-build-teable.yaml
@@ -981,6 +990,26 @@ jobs:
       status: ${{ needs.determine-status.outputs.status }}
       start_time: ${{ needs.track-start-cloud.outputs.start_time }}
     secrets:
-      TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
       RCI_APP_ID: ${{ secrets.RCI_APP_ID }}
       RCI_APP_PRIVATE_KEY: ${{ secrets.RCI_APP_PRIVATE_KEY }}
+
+  stage-cloud:
+    # Start a separate run. A new build cancels this build's concurrency
+    # group and must never interrupt a staging migration already in flight.
+    needs: [prepare-release, determine-status, track-start-cloud, track-complete-cloud, track-complete-ee]
+    if: needs.prepare-release.outputs.mode == 'release' && needs.determine-status.outputs.status == 'Released'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Start staging for the tracked cloud build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_TAG: ${{ needs.prepare-release.outputs.release_id }}
+          RECORD_ID: ${{ needs.track-start-cloud.outputs.record_id }}
+          TRIGGER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          gh workflow run manual-ecs-staging-deploy.yml --ref main --repo "$GITHUB_REPOSITORY" \
+            -f "image_tag=$IMAGE_TAG" -f "release_record_id=$RECORD_ID" -f "trigger=$TRIGGER"
