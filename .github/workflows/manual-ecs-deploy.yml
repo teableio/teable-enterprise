@@ -725,6 +725,7 @@ jobs:
   sync-aliyun:
     permissions:
       contents: read
+      packages: read  # The called workflow pulls the private images from GHCR.
       id-token: write
     needs: [stamp-release, promote-latest]
     if: needs.promote-latest.result == 'success'
