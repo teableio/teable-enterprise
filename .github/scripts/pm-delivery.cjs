@@ -1,0 +1,112 @@
+"use strict";
+// All private PR metadata stays in this process. Only delivery IDs, PR numbers
+// and commit evidence go to the verified project endpoint.
+const sha = /^[a-f0-9]{40}$/;
+async function read(path) {
+  const response = await fetch(
+    "https://api.github.com/repos/teableio/teable-ee/" + path,
+    {
+      headers: {
+        Authorization: "Bearer " + process.env.GH_TOKEN,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "Teable-Project-Delivery",
+      },
+      signal: AbortSignal.timeout(20000),
+      redirect: "error",
+    },
+  );
+  if (!response.ok)
+    throw Error("GitHub read HTTP " + response.status, {
+      cause: response.status,
+    });
+  return response.json();
+}
+async function evidence(get, pr, staging) {
+  if (!/^[1-9]\d*$/.test(pr) || !sha.test(staging))
+    throw Error("Unexpected delivery target");
+  const info = await get("pulls/" + pr);
+  if (info.base?.ref !== "develop" || info.head?.ref === "testing-cn")
+    return null;
+  if (info.state === "closed" && info.merged === false) return { closed: true };
+  if (!info.merged) return null;
+  const merge = info.merge_commit_sha;
+  if (!sha.test(merge) || !info.changed_files || info.changed_files > 100)
+    return null;
+  const files = await get("pulls/" + pr + "/files?per_page=100");
+  if (!Array.isArray(files) || files.length !== info.changed_files)
+    throw Error("Incomplete PR file list");
+  if (
+    files.some((f) =>
+      /(^|\/)(mobile|ios|android|native)(\/|$)/i.test(f.filename),
+    )
+  )
+    return null;
+  const comparison = await get("compare/" + merge + "..." + staging);
+  if (!["identical", "ahead", "behind", "diverged"].includes(comparison.status))
+    throw Error("Unknown commit comparison");
+  return {
+    sha: merge,
+    covered: ["identical", "ahead"].includes(comparison.status),
+  };
+}
+async function reconcile(send, get = read) {
+  let after = 0,
+    seen = 0,
+    confirmed = 0,
+    failed = 0;
+  const cache = new Map(),
+    errors = new Set();
+  for (;;) {
+    const { rows, next } = await send("deliveryPage", { after });
+    if (!Array.isArray(rows) || rows.length > 25) throw Error("Invalid page");
+    const checks = [];
+    for (const { id, pr, staging } of rows) {
+      seen++;
+      const key = pr + "/" + staging;
+      try {
+        if (!cache.has(key)) cache.set(key, await evidence(get, pr, staging));
+        const match = cache.get(key);
+        if (match) checks.push({ id, pr, staging, ...match });
+      } catch (error) {
+        if (Number.isInteger(error?.cause)) errors.add(error.cause);
+        failed++;
+      }
+    }
+    if (checks.length) {
+      const { applied } = await send("deliveryResults", { after, checks });
+      if (
+        !Number.isSafeInteger(applied) ||
+        applied < 0 ||
+        applied > checks.length
+      )
+        throw Error("Invalid project confirmation");
+      confirmed += applied;
+    }
+    if (next === null) break;
+    if (!Number.isSafeInteger(next) || next <= after)
+      throw Error("Invalid cursor");
+    after = next;
+  }
+  console.log(
+    "Delivery checks: " +
+      seen +
+      ", confirmed: " +
+      confirmed +
+      ", failed: " +
+      failed,
+  );
+  if (errors.size) console.error("GitHub status codes", [...errors].join(", "));
+  if (failed) throw Error("Some GitHub evidence was unavailable");
+  return confirmed;
+}
+module.exports = { evidence, reconcile };
+if (require.main === module) {
+  const { send } = require("./pm-event.cjs");
+  reconcile(send).catch((error) => {
+    const status = error.message?.match(
+      /^Project Management rejected (deliveryPage|deliveryResults) \(HTTP \d{3}\)$/,
+    );
+    console.error(status ? status[0] : "Delivery check failed");
+    process.exitCode = 1;
+  });
+}

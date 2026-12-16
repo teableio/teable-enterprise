@@ -1,0 +1,82 @@
+const assert = require("node:assert/strict");
+const { test } = require("node:test");
+const { evidence, reconcile } = require("./pm-delivery.cjs");
+const head = "1".repeat(40),
+  merge = "a".repeat(40);
+const pull = {
+  state: "closed",
+  merged: true,
+  merge_commit_sha: merge,
+  changed_files: 1,
+  base: { ref: "develop" },
+  head: { ref: "feature" },
+};
+const replies = (items) => async () => items.shift();
+test("requires actual staging ancestry and distinguishes pending coverage", async () => {
+  for (const status of ["ahead", "identical", "behind", "diverged"]) {
+    const paths = [];
+    const result = await evidence(
+      async (path) => {
+        paths.push(path);
+        return [pull, [{ filename: "src/index.ts" }], { status }][
+          paths.length - 1
+        ];
+      },
+      "100",
+      head,
+    );
+    assert.equal(paths[2], "compare/" + merge + "..." + head);
+    assert.deepEqual(result, {
+      sha: merge,
+      covered: ["ahead", "identical"].includes(status),
+    });
+  }
+});
+test("closed, mobile, large, testing and open PRs never cause acceptance", async () => {
+  assert.deepEqual(
+    await evidence(replies([{ ...pull, merged: false }]), "11", head),
+    { closed: true },
+  );
+  for (const cases of [
+    [pull, [{ filename: "enterprise/mobile/a.ts" }]],
+    [{ ...pull, changed_files: 101 }],
+    [{ ...pull, head: { ref: "testing-cn" } }],
+    [{ ...pull, state: "open", merged: false }],
+  ]) {
+    assert.equal(await evidence(replies(cases), "11", head), null);
+  }
+  await assert.rejects(evidence(replies([]), "../../invalid", head));
+});
+test("two links to one PR are checked together, a missing PR does not suppress them", async () => {
+  const request = { id: 2, pr: "33", staging: head };
+  let results;
+  let count = 0;
+  await assert.rejects(
+    reconcile(
+      async (event, body) => {
+        if (event === "deliveryPage")
+          return {
+            rows: [
+              { ...request, pr: "34", id: 1 },
+              request,
+              { ...request, id: 3 },
+            ],
+            next: null,
+          };
+        assert.equal(event, "deliveryResults");
+        results = body.checks;
+        return { applied: 2 };
+      },
+      async (path) => {
+        count++;
+        if (path === "pulls/34") throw Error("missing");
+        return { ...pull, merged: false };
+      },
+    ),
+  );
+  assert.deepEqual(results, [
+    { ...request, closed: true },
+    { ...request, id: 3, closed: true },
+  ]);
+  assert.equal(count, 2);
+});
