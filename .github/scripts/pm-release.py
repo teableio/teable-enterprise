@@ -61,6 +61,13 @@ def send(action):
             raise ValueError("Missing build ID")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print("record_id=" + record, file=out)
+    if action == "staging":
+        notice = result.get("staging")
+        if str(result.get("id")) != os.environ["RECORD_ID"] or not isinstance(notice, dict):
+            raise ValueError("Missing staging metadata for the acknowledged build")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            # A single line, even when titles contain newlines or Actions syntax.
+            print("staging=" + json.dumps(notice, ensure_ascii=True), file=out)
     print("Project Management acknowledged " + action)
     return result
 

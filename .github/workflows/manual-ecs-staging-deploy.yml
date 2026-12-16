@@ -96,7 +96,7 @@ jobs:
     steps:
       - name: Record start time
         id: start_time
-        run: echo "start=$(date +%s)" >> $GITHUB_OUTPUT
+        run: echo "start=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -393,7 +393,7 @@ jobs:
           MIGEOF
           echo "waiting for migration job ${JOB}..."
           MIG_OK=""
-          for i in $(seq 1 180); do
+          for _ in $(seq 1 180); do
             ST=$(kubectl -n teable-staging get job "${JOB}" \
               -o jsonpath='{range .status.conditions[*]}{.type}={.status} {end}' 2>/dev/null || echo "")
             case "$ST" in
@@ -477,11 +477,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        if: inputs.release_record_id != ''
         with:
           persist-credentials: false
 
       - name: Record staging outcome
+        id: receipt
         if: inputs.release_record_id != ''
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
@@ -492,77 +492,12 @@ jobs:
       - name: Send Feishu staging deploy notification
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
-          # 手动 dispatch 无 release 元数据时,用 trigger 输入标注来源(如运维验证跑),不再显示 unknown
-          AUTHOR: ${{ inputs.release_author || inputs.trigger || 'unknown' }}
-          PR: ${{ inputs.release_pr || '无' }}
-          ISSUES: ${{ inputs.release_issues || '无关联 Issue' }}
+          STAGING: ${{ steps.receipt.outputs.staging }}
+          RECORD_ID: ${{ inputs.release_record_id }}
+          AUTHOR: ${{ inputs.release_author || inputs.trigger }}
+          PR: ${{ inputs.release_pr }}
+          ISSUES: ${{ inputs.release_issues }}
           DEPLOY_SUCCESS: ${{ (needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true') && 'true' || 'false' }}
           EKS_SUPERSEDED: ${{ needs.deploy-eks.outputs.skipped == 'true' && 'true' || 'false' }}
           FEISHU_WEBHOOK_URL: ${{ secrets.LARK_BOT_URL }}
-        run: |
-          if [ -z "$FEISHU_WEBHOOK_URL" ]; then
-            echo "::error::LARK_BOT_URL is not configured"
-            exit 1
-          fi
-
-          RELEASE_TAG="${IMAGE_TAG}"
-          if [ "$EKS_SUPERSEDED" = "true" ]; then
-            RELEASE_TAG="${RELEASE_TAG}（EKS 侧被更新的 run 取代，未安装本版本）"
-          fi
-
-          if [ "$DEPLOY_SUCCESS" = "true" ]; then
-            HEADER_COLOR="yellow"
-            TITLE="🚀 Staging 部署成功 ${RELEASE_TAG}"
-          else
-            HEADER_COLOR="red"
-            TITLE="❌ Staging 部署失败 ${RELEASE_TAG}"
-          fi
-
-          # Format issues as bullet list
-          ISSUE_LIST=$(echo "$ISSUES" | sed 's/^/• /' | sed '/^• $/d')
-          if [ -z "$ISSUE_LIST" ]; then
-            ISSUE_LIST="无关联 Issue"
-          fi
-
-          card_payload=$(jq -n \
-            --arg title "$TITLE" \
-            --arg color "$HEADER_COLOR" \
-            --arg tag "$RELEASE_TAG" \
-            --arg author "$AUTHOR" \
-            --arg pr "$PR" \
-            --arg issues "$ISSUE_LIST" \
-            '{
-              "msg_type": "interactive",
-              "card": {
-                "header": {
-                  "title": { "tag": "plain_text", "content": $title },
-                  "template": $color
-                },
-                "elements": [
-                  {
-                    "tag": "div",
-                    "fields": [
-                      { "is_short": true, "text": { "tag": "lark_md", "content": ("**Tag**\n" + $tag) } },
-                      { "is_short": true, "text": { "tag": "lark_md", "content": ("**Author**\n" + $author) } },
-                      { "is_short": true, "text": { "tag": "lark_md", "content": ("**PR**\n" + $pr) } }
-                    ]
-                  },
-                  { "tag": "hr" },
-                  {
-                    "tag": "div",
-                    "text": { "tag": "lark_md", "content": ("**📋 关联 Issue：**\n" + $issues) }
-                  }
-                ]
-              }
-            }')
-
-          http_code=$(curl -s -w "%{http_code}" -o /tmp/feishu.json -X POST \
-            "$FEISHU_WEBHOOK_URL" \
-            -H 'Content-Type: application/json' \
-            -d "$card_payload")
-
-          echo "Feishu notification HTTP: $http_code"
-          if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
-            echo "::warning::Feishu notification failed"
-            cat /tmp/feishu.json
-          fi
+        run: python3 .github/scripts/pm_staging_notice.py
