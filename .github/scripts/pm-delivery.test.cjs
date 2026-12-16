@@ -80,3 +80,32 @@ test("two links to one PR are checked together, a missing PR does not suppress t
   ]);
   assert.equal(count, 2);
 });
+test("reissues identical requests on transient verification failure, never on forbidden or malformed data", async () => {
+  const { signed } = require("./pm-delivery.cjs");
+  for (const code of [401, 429, 502, 403, 409]) {
+    let calls = 0;
+    const probe = async (event, fields) => {
+      calls++;
+      assert.equal(event, "deliveryPage");
+      assert.deepEqual(fields, { after: 25 });
+      if (calls < 3)
+        throw Error(
+          "Project Management rejected deliveryPage (HTTP " + code + ")",
+        );
+      return { rows: [], next: null };
+    };
+    const operation = signed(
+      probe,
+      "deliveryPage",
+      { after: 25 },
+      async () => {},
+    );
+    if (code === 403 || code === 409) {
+      await assert.rejects(operation);
+      assert.equal(calls, 1);
+    } else {
+      assert.deepEqual(await operation, { rows: [], next: null });
+      assert.equal(calls, 3);
+    }
+  }
+});

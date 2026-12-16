@@ -99,10 +99,32 @@ async function reconcile(send, get = read) {
   if (failed) throw Error("Some GitHub evidence was unavailable");
   return confirmed;
 }
-module.exports = { evidence, reconcile };
+// A transient signing-key lookup failure is surfaced as an identity rejection.
+// Reissue the same idempotent request with a fresh job identity. Never retry
+// a rejected payload or a forbidden action.
+async function signed(
+  send,
+  event,
+  fields,
+  delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await send(event, fields);
+    } catch (error) {
+      const transient =
+        /^(?:Project Management rejected (?:deliveryPage|deliveryResults) \(HTTP (?:401|429|50[0234])\)|GitHub identity HTTP (?:429|50[0234]))$/.test(
+          error.message,
+        );
+      if (!transient || attempt >= 2) throw error;
+      await delay(1500 * (attempt + 1));
+    }
+  }
+}
+module.exports = { evidence, reconcile, signed };
 if (require.main === module) {
   const { send } = require("./pm-event.cjs");
-  reconcile(send).catch((error) => {
+  reconcile((event, fields) => signed(send, event, fields)).catch((error) => {
     const status = error.message?.match(
       /^Project Management rejected (deliveryPage|deliveryResults) \(HTTP \d{3}\)$/,
     );
