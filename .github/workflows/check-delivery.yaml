@@ -1,9 +1,7 @@
 name: Verify staging coverage
 on:
-  workflow_run:
-    workflows: ["Manual ECS Staging Deploy"]
-    types: [completed]
-    branches: [main]
+  # The staging job dispatches this once it records a successful deployment.
+  # Reconcile late links and missed events even without a new deployment.
   schedule:
     - cron: '23 * * * *'
   workflow_dispatch:
@@ -18,11 +16,7 @@ concurrency:
 
 jobs:
   verify:
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:

@@ -472,6 +472,8 @@ jobs:
       id-token: write
     name: Record Deployment in Teable
     needs: [prepare, deploy-eks]
+    outputs:
+      recorded: ${{ steps.receipt.outcome == 'success' }}
     if: always()
     runs-on: ubuntu-latest
 
@@ -501,3 +503,21 @@ jobs:
           EKS_SUPERSEDED: ${{ needs.deploy-eks.outputs.skipped == 'true' && 'true' || 'false' }}
           FEISHU_WEBHOOK_URL: ${{ secrets.LARK_BOT_URL }}
         run: python3 .github/scripts/pm_staging_notice.py
+
+  check-delivery:
+    name: Verify PR coverage for this staging release
+    needs: [deploy-eks, notify]
+    # Trigger only after the tracked build has actually been deployed and
+    # acknowledged. The bot's availability is independent of this check.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+          inputs.release_record_id != '' && needs.notify.outputs.recorded == 'true' &&
+          needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Check the latest acknowledged deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run check-delivery.yaml --repo "$GITHUB_REPOSITORY" --ref main
