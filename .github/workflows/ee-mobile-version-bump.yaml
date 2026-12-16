@@ -31,6 +31,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 concurrency:
   group: ee-mobile-version-bump
@@ -41,6 +42,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # Remote-CI app, scoped to teable-ee: reads app.config.ts, pushes the bump
       # branch, opens the PR and merges it. PRs opened with it still run CI.
       - name: Mint teable-ee token
@@ -60,8 +64,6 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          # Same base as the Mobile Releases table the release workflow writes with it.
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           # Read as a string: a boolean false would otherwise vanish in an && / || expression.
           DRY_RUN: ${{ format('{0}', inputs.dry_run) }}
         run: |
@@ -76,11 +78,6 @@ jobs:
             'READY_FOR_DISTRIBUTION', 'REPLACED_WITH_NEW_VERSION',
           ]);
           const VERSION_LINE = /^  version: '(\d+\.\d+\.\d+)',$/m;
-          // The issue table (Issue management) and the fields an issue is filed with.
-          const ISSUES = 'https://app.teable.ai/api/table/tblNHimLUhUDtC3K7Jk';
-          const ISSUE_ID = 'fldHodMrroUb4t9NimT';
-          const DESCRIPTION = 'fldmaRyC6TkhumRDs5X';
-          const OWNER = 'bieber@teable.ai';
           const parse = value => /^\d+\.\d+\.\d+$/.test(value) ? value.split('.').map(Number) : null;
           const compare = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
 
@@ -120,65 +117,18 @@ jobs:
             if (!res.ok) throw new Error(`GitHub ${method} HTTP ${res.status}`);
             return { status: res.status, data: await res.json() };
           }
-          async function teable(path, method = 'GET', body) {
-            const res = await fetch(`${ISSUES}${path}`, {
-              method,
-              headers: { Authorization: `Bearer ${process.env.TEABLE_API_TOKEN}`, 'Content-Type': 'application/json' },
-              body: body === undefined ? undefined : JSON.stringify(body),
-              signal: AbortSignal.timeout(30000),
-            });
-            if (!res.ok) throw new Error(`Teable ${method} HTTP ${res.status}`);
-            return res.json();
-          }
-          // The branch named in the description finds the issue again when an earlier run filed
-          // it but stopped before the PR, so a rerun does not file a second one.
-          async function fileIssue(approved, next, branch) {
-            const marker = `Branch: ${branch}`;
-            const query = new URLSearchParams({
-              fieldKeyType: 'id', take: '1',
-              filter: JSON.stringify({ conjunction: 'and', filterSet: [
-                { fieldId: DESCRIPTION, operator: 'contains', value: marker },
-              ] }),
-            });
-            let record = (await teable(`/record?${query}`)).records?.[0];
-            if (!record) {
-              const created = await teable('/record', 'POST', {
-                fieldKeyType: 'id', typecast: true,
-                records: [{ fields: {
-                  [DESCRIPTION]: [
-                    `iOS ${approved} 已通过 App Store 审核，App Store Connect 随即关闭了 ${approved} 的 train：`,
-                    `之后同版本号的 TestFlight 上传会失败（Invalid Pre-Release Train），也不能再提交外部测试。`,
-                    'teable-enterprise 的 EE Mobile Version Bump 工作流把 enterprise/mobile/app.config.ts 的',
-                    `version 升到 ${next}，自动开 PR 并直接合并进 develop，develop 的移动端构建随之恢复上传。`,
-                    '只改这一行版本号，不改代码、不涉及客户数据；要换别的版本号，另开 PR 改 version。',
-                    '',
-                    marker,
-                  ].join('\n'),
-                  fldUqfNhgSeMfnbmmTN: 'Feature request', // Type
-                  fldzmyl9RVJGM8LIW6L: 'P1', // Priority: develop builds stop reaching TestFlight
-                  fldG6IxvweKt7rWFN9p: 'Cloud', // Edition
-                  fldZEOhIAR7u39qwN5i: OWNER, // Email
-                  fldfCutUFNWofErzEsT: OWNER, // Assignee
-                } }],
-              });
-              record = created.records?.[0];
-              if (!record || !/^rec[a-zA-Z0-9]+$/.test(record.id)) throw new Error('Issue creation returned no record ID');
-            }
-            // The T number is a formula; give it a moment to compute.
-            for (let attempt = 0; !/^T\d+$/.test(record.fields?.[ISSUE_ID] ?? '') && attempt < 5; attempt++) {
-              await new Promise(resolve => setTimeout(resolve, 1000));
-              record = await teable(`/record/${record.id}?fieldKeyType=id`);
-            }
-            const id = record.fields?.[ISSUE_ID];
-            if (!/^T\d+$/.test(id ?? '')) throw new Error('Issue ID did not resolve');
-            return id;
+          async function fileIssue(approved, next) {
+            const { send } = require('./.github/scripts/pm-event.cjs');
+            const { issueCode } = await send('mobileIssue', { approved, next });
+            if (!/^T[1-9]\d*$/.test(issueCode || '')) throw Error('Missing T number');
+            return issueCode;
           }
           async function readConfig(ref) {
             const { data } = await github(`/repos/${REPO}/contents/${FILE}?ref=${encodeURIComponent(ref)}`);
             return { sha: data.sha, source: Buffer.from(data.content, 'base64').toString('utf8') };
           }
           async function propose(approved, next, branch) {
-            const issue = await fileIssue(approved, next, branch);
+            const issue = await fileIssue(approved, next);
             console.log(`Issue: ${issue}`);
             const { data: head } = await github(`/repos/${REPO}/git/ref/heads/develop`);
             // 422: the branch is left over from an interrupted run; carry on with it.
@@ -214,8 +164,14 @@ jobs:
           }
 
           (async () => {
-            for (const name of ['ASC_KEY_P8', 'ASC_KEY_ID', 'ASC_ISSUER_ID', 'GH_TOKEN', 'TEABLE_API_TOKEN']) {
+            for (const name of ['ASC_KEY_P8', 'ASC_KEY_ID', 'ASC_ISSUER_ID', 'GH_TOKEN']) {
               if (!process.env[name]) throw new Error(`Missing ${name}`);
+            }
+            if (process.env.DRY_RUN === 'true') {
+              const { send } = require('./.github/scripts/pm-event.cjs');
+              const probe = await send('mobileProbe', {});
+              if (!probe.ready) throw Error('Project Management unavailable');
+              console.log('Project Management acknowledged dry run');
             }
             const versions = await asc(`/apps/${APP}/appStoreVersions?filter[platform]=IOS&limit=200`
               + '&fields[appStoreVersions]=versionString,appVersionState');

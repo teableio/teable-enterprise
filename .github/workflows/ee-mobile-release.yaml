@@ -8,8 +8,6 @@
 # Public logs carry exit codes and error lines only; the private repository's content stays
 # in files on the runner. The first job reserves a Mobile Releases row and its build number;
 # the last job updates its outcome (success, failure, cancelled, or superseded by a newer run).
-# A Teable automation there is what posts the R&D Feishu card, the same way Web releases are
-# announced.
 name: EE Mobile Release
 
 on:
@@ -53,11 +51,13 @@ permissions:
 env:
   EE_SHA: ${{ github.event.inputs.ee_sha || github.event.client_payload.ee_sha }}
   PLATFORMS: ${{ github.event.inputs.platforms || github.event.client_payload.platforms || 'both' }}
-  MOBILE_TABLE: tblheQqpvzF9MpTSYqO
   EXPO_PUBLIC_SERVER_URL: https://app.teable.ai
 
 jobs:
   prepare:
+    permissions:
+      contents: read
+      id-token: write
     name: Reserve build number
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -92,79 +92,27 @@ jobs:
       - name: Resolve commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Allocate from Teable
+      - name: Check out the signed receipt client
+        uses: actions/checkout@v4
+        with:
+          path: .tracking
+          persist-credentials: false
+      - name: Allocate from Project Management
         id: allocate
         env:
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           RELEASE_SHA: ${{ steps.commit.outputs.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-          SOURCE: ${{ github.event_name == 'workflow_dispatch' && '手动' || 'develop 合并' }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
-          const table = `https://app.teable.ai/api/table/${process.env.MOBILE_TABLE}`;
-          const allocated = 'fldvxneaC4umnduDmDT';
-          const actual = 'fldWgSjUszaamyu1qiu';
-          const output = (key, value) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
-          async function api(path, method = 'GET', body) {
-            const res = await fetch(`${table}${path}`, {
-              method,
-              headers: { Authorization: `Bearer ${process.env.TEABLE_API_TOKEN}`, 'Content-Type': 'application/json' },
-              body: body === undefined ? undefined : JSON.stringify(body),
-              signal: AbortSignal.timeout(30000),
-            });
-            if (!res.ok) throw new Error(`Teable allocation HTTP ${res.status}`);
-            return res.json();
-          }
-          async function maximum(field) {
-            const query = new URLSearchParams({
-              fieldKeyType: 'id', take: '1', projection: field,
-              orderBy: JSON.stringify([{ fieldId: field, order: 'desc' }]),
-              filter: JSON.stringify({ conjunction: 'and', filterSet: [{ fieldId: field, operator: 'isNotEmpty', value: null }] }),
-            });
-            const data = await api(`/record?${query}`);
-            if (!Array.isArray(data.records)) throw new Error('Invalid Teable record response');
-            const value = data.records[0]?.fields[field] ?? 0;
-            if (!Number.isSafeInteger(value) || value < 0) throw new Error('Invalid previous build number');
-            return value;
-          }
+          const { send } = require('./.tracking/.github/scripts/pm-event.cjs');
           (async () => {
-            if (!process.env.TEABLE_API_TOKEN) throw new Error('Missing TEABLE_API_TOKEN');
-            // Changing/resetting the remote formula must never silently move releases backwards.
-            const field = await api(`/field/${allocated}`);
-            if (field.type !== 'formula' || field.options?.expression !== 'AUTO_NUMBER() + 14332') {
-              throw new Error('Build allocation formula changed; reconcile the sequence before building');
-            }
-            const previous = Math.max(14366, await maximum(actual), await maximum(allocated));
-            // One POST only: an ambiguous network failure may consume a number, never reuse it.
-            const created = await api('/record', 'POST', {
-              fieldKeyType: 'id', typecast: true,
-              records: [{ fields: {
-                fldgBV1XkZ6l5d6r9W6: `Building ${process.env.GITHUB_RUN_ID}/${process.env.GITHUB_RUN_ATTEMPT}`,
-                fld0Mt4fh2adcyAb1o3: 'Building',
-                fldVQzDCz4j5nnxts17: process.env.RELEASE_SHA,
-                fldma4dHn1odiPU3wyg: process.env.RUN_URL,
-                fldOQr5i2AzUzwPOge1: process.env.SOURCE,
-                ...(process.env.PLATFORMS !== 'android' ? {
-                  fldckrvAHfy4HfffRpb: 'App Store',
-                } : {}),
-              } }],
+            const { id, number } = await send('mobileReserve', {
+              commit: process.env.RELEASE_SHA, platforms: process.env.PLATFORMS,
             });
-            let row = created.records?.[0];
-            if (!row || !/^rec[a-zA-Z0-9]+$/.test(row.id)) throw new Error('Allocation returned no record ID');
-            // Allow computed values to become readable without creating another allocation.
-            for (let attempt = 0; row.fields?.[allocated] == null && attempt < 5; attempt++) {
-              await new Promise(resolve => setTimeout(resolve, 1000));
-              row = await api(`/record/${row.id}?fieldKeyType=id`);
-            }
-            const number = row.fields?.[allocated];
-            if (!Number.isSafeInteger(number) || number <= previous || number > 2100000000) {
-              throw new Error('Allocated build number is missing, stale or out of range; stop without fallback');
-            }
-            await api(`/record/${row.id}`, 'PATCH', {
-              fieldKeyType: 'id', record: { fields: { [actual]: number } },
-            });
-            output('record_id', row.id);
+            if (!Number.isSafeInteger(id) || id < 1 || !Number.isSafeInteger(number) ||
+                number <= 14573 || number > 2100000000) throw Error('Invalid allocation');
+            const output = (key, value) => fs.appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+            output('record_id', id);
             output('build_number', number);
             output('attempt', process.env.GITHUB_RUN_ATTEMPT);
             output('started', Math.floor(Date.now() / 1000));
@@ -642,10 +590,7 @@ jobs:
             echo "- result: ${{ job.status }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # Update the row reserved by prepare; never create a second row and consume another number. A Teable
-  # automation (移动端构建通知（研发群）) turns that row into the Feishu card — the same place the
-  # Web release notification is built, so the card lives with the people who read it and not
-  # in this file. Nothing here talks to Feishu. Runs whatever the build jobs did.
+  # Finalize the reservation for this attempt, including cancellations.
   track:
     name: Teable
     needs: [prepare, ios, android]
@@ -656,19 +601,18 @@ jobs:
     permissions:
       actions: read
       checks: read
+      contents: read
+      id-token: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Record the build in Teable
         env:
           GH_TOKEN: ${{ github.token }}
-          TEABLE_API_TOKEN: ${{ secrets.TEABLE_API_TOKEN }}
           EE_SHA: ${{ needs.prepare.outputs.sha }}
           ALLOCATION_ROW: ${{ needs.prepare.outputs.record_id }}
           ALLOCATION_STARTED: ${{ needs.prepare.outputs.started }}
-          # https://app.teable.ai/base/bserJ2pmgiLHFHfXNwE/table/tblheQqpvzF9MpTSYqO
-          MOBILE_TABLE: tblheQqpvzF9MpTSYqO
-          RELEASES_TABLE: tblAhVLOxNtvkaF1ii5
-          RELEASES_COMMIT_FIELD: fldmRSvaoLTr4uAb6Hh
-          RELEASES_MOBILE_FIELD: fldTVCH1y2dtFjA4FRA
           IOS: ${{ needs.ios.result }}
           ANDROID: ${{ needs.android.result }}
           BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
@@ -680,11 +624,8 @@ jobs:
           ANDROID_STARTED: ${{ needs.android.outputs.started }}
           APK_URL: ${{ needs.android.outputs.apk_url }}
           PLAY: ${{ needs.android.outputs.play }}
-          SOURCE: ${{ github.event_name == 'workflow_dispatch' && '手动' || 'develop 合并' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
-          api() { curl -sS -w '\n%{http_code}' -H "Authorization: Bearer $TEABLE_API_TOKEN" "$@"; }
-
+          set -euo pipefail
           platform() {
             case "$1" in
               success) echo Success ;;
@@ -726,62 +667,20 @@ jobs:
           if [ -n "$ANDROID_STARTED" ] && [ -n "$IOS_STARTED" ] && [ "$ANDROID_STARTED" -lt "$IOS_STARTED" ]; then START="$ANDROID_STARTED"; fi
           MINUTES=null; if [ -n "$START" ]; then MINUTES=$(( ($(date +%s) - START + 59) / 60 )); fi
 
-          if [ -n "$BUILD_NUMBER" ]; then BUILD="${VERSION:-?} (${BUILD_NUMBER})"; else BUILD="${EE_SHA:0:7}"; fi
-          if [ "$UPLOAD" = "false" ]; then UPLOADED=false; else UPLOADED=true; fi
+          jq -cn --argjson id "$ALLOCATION_ROW" --argjson number "$BUILD_NUMBER" \
+            --arg commit "$EE_SHA" --arg status "$STATUS" --arg ios "$(platform "$IOS")" \
+            --arg android "$(platform "$ANDROID")" --arg play "$PLAY_STATUS" \
+            --arg version "$VERSION" --arg message "$SUBJECT" --arg author "$AUTHOR" \
+            --argjson duration "$MINUTES" --arg apk "$APK_URL" --arg upload "$UPLOAD" \
+            '{id:$id,number:$number,commit:$commit,status:$status,ios:$ios,android:$android,play:$play,
+              version:$version,message:$message,author:$author,duration:$duration,apk:$apk,
+              uploaded:($upload=="true")}' |
+            tee "$RUNNER_TEMP/mobile.json" |
+            node .github/scripts/pm-event.cjs mobileDone |
+            jq -e --argjson n "$BUILD_NUMBER" '.number==$n'
 
-          # A merge that touched both the app and the server also produced a Web release from
-          # this very commit (one row per edition); hang this build off them. A mobile-only
-          # merge has none — build-trigger.yml ignores those paths — and the link stays empty.
-          FILTER=$(jq -n --arg field "$RELEASES_COMMIT_FIELD" --arg sha "$EE_SHA" \
-            '{conjunction:"and",filterSet:[{fieldId:$field,operator:"is",value:$sha}]}')
-          RELEASE_IDS=
-          FOUND=$(api -G "https://app.teable.ai/api/table/${RELEASES_TABLE}/record" \
-            --data-urlencode 'fieldKeyType=dbFieldName' --data-urlencode 'take=10' \
-            --data-urlencode 'projection=tag' --data-urlencode "filter=$FILTER" | sed '$d')
-          if [ -n "$FOUND" ]; then RELEASE_IDS=$(printf '%s' "$FOUND" | jq -r '.records[]?.id' 2>/dev/null || true); fi
-          echo "web releases from this commit: $(printf '%s' "$RELEASE_IDS" | grep -c . || true)"
-
-          payload=$(jq -n \
-            --arg build "$BUILD" --arg status "$STATUS" \
-            --arg ios "$(platform "$IOS")" --arg android "$(platform "$ANDROID")" \
-            --arg play "$PLAY_STATUS" --arg version "$VERSION" \
-            --argjson build_number "${BUILD_NUMBER:-null}" \
-            --arg commit "$EE_SHA" --arg subject "$SUBJECT" --arg author "$AUTHOR" \
-            --argjson duration "$MINUTES" --arg source "$SOURCE" \
-            --arg runs "$RUN_URL" --arg apk "$APK_URL" \
-            --argjson uploaded "$UPLOADED" \
-            '{fieldKeyType:"dbFieldName", typecast:true, records:[{fields:{
-                Build:$build, Status:$status, iOS:$ios, Android:$android, Play:$play,
-                Version:$version, Build_number:$build_number, Commit:$commit,
-                Commit_message:$subject, Author:$author, Build_duration:$duration,
-                Source:$source, Runs:$runs, APK:$apk, Uploaded:$uploaded}}]}')
-
-          payload=$(printf '%s' "$payload" | jq '{fieldKeyType, typecast, record: .records[0]}')
-          RESPONSE=$(api -X PATCH "https://app.teable.ai/api/table/${MOBILE_TABLE}/record/${ALLOCATION_ROW}" \
-            -H 'Content-Type: application/json' -d "$payload")
-          HTTP=$(printf '%s' "$RESPONSE" | tail -1)
-          echo "teable: HTTP ${HTTP}"
-          # A row that never lands means no Feishu card and no trace of this build — fail loudly.
-          case "$HTTP" in
-            2??) ;;
-            *) echo "::error title=Teable tracking failed::${BUILD} (${STATUS}) was not recorded"
-               exit 1 ;;
-          esac
-
-          # Link from the Releases side, which is many-to-one: assigning it moves the row to
-          # this build. Creating the row with a Releases[] array instead is rejected with
-          # "already linked to another record" as soon as the commit has been built before,
-          # and a rejected create means no row, no Feishu card and a red run for a build that
-          # actually succeeded. The card matters more than the link, so a failure here warns.
-          ROW="$ALLOCATION_ROW"
-          for rid in $RELEASE_IDS; do
-            [ -n "$ROW" ] || break
-            LINK=$(api -X PATCH "https://app.teable.ai/api/table/${RELEASES_TABLE}/record/${rid}" \
-              -H 'Content-Type: application/json' \
-              -d "$(jq -n --arg f "$RELEASES_MOBILE_FIELD" --arg row "$ROW" \
-                    '{fieldKeyType:"id", record:{fields:{($f):{id:$row}}}}')" | tail -1)
-            case "$LINK" in
-              2??) echo "linked ${rid} -> ${ROW}" ;;
-              *) echo "::warning title=Release link skipped::${rid} -> ${ROW} (HTTP ${LINK})" ;;
-            esac
-          done
+      - name: Notify mobile build channels after the receipt
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          MOBILE_FEISHU_EXTRA_WEBHOOK: ${{ secrets.MOBILE_FEISHU_EXTRA_WEBHOOK }}
+        run: node .github/scripts/mobile-notice.cjs < "$RUNNER_TEMP/mobile.json"
