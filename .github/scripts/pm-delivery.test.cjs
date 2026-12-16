@@ -32,13 +32,25 @@ test("requires actual staging ancestry and distinguishes pending coverage", asyn
     });
   }
 });
-test("closed, mobile, large, testing and open PRs never cause acceptance", async () => {
+test("mobile and mixed PRs retain merge evidence without claiming native delivery", async () => {
+  for (const files of [
+    [{ filename: "enterprise/mobile/a.ts" }],
+    [{ filename: "web/component.tsx" }, { filename: "enterprise/mobile/src/features/tree/CreateNodeSheet.tsx" }],
+  ]) {
+    const result = await evidence(
+      replies([{ ...pull, changed_files: files.length }, files]),
+      "5090",
+      merge,
+    );
+    assert.deepEqual(result, { sha: merge, covered: false });
+  }
+});
+test("closed, large, testing and open PRs never cause acceptance", async () => {
   assert.deepEqual(
     await evidence(replies([{ ...pull, merged: false }]), "11", head),
     { closed: true },
   );
   for (const cases of [
-    [pull, [{ filename: "enterprise/mobile/a.ts" }]],
     [{ ...pull, changed_files: 101 }],
     [{ ...pull, head: { ref: "testing-cn" } }],
     [{ ...pull, state: "open", merged: false }],

@@ -35,12 +35,14 @@ async function evidence(get, pr, staging) {
   const files = await get("pulls/" + pr + "/files?per_page=100");
   if (!Array.isArray(files) || files.length !== info.changed_files)
     throw Error("Incomplete PR file list");
+  // A merged mobile or mixed PR is still merged. A cloud deployment
+  // alone never proves delivery of the native build.
   if (
     files.some((f) =>
       /(^|\/)(mobile|ios|android|native)(\/|$)/i.test(f.filename),
     )
   )
-    return null;
+    return { sha: merge, covered: false };
   const comparison = await get("compare/" + merge + "..." + staging);
   if (!["identical", "ahead", "behind", "diverged"].includes(comparison.status))
     throw Error("Unknown commit comparison");
