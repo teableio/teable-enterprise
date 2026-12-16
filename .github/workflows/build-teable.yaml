@@ -193,6 +193,7 @@ jobs:
     if: needs.prepare-release.outputs.mode == 'release'
     uses: ./.github/workflows/track-build-teable.yaml
     with:
+      source_sha: ${{ needs.prepare-release.outputs.source_sha }}
       action: create
       edition: ee
       status: Building
@@ -209,6 +210,7 @@ jobs:
     if: needs.prepare-release.outputs.mode == 'release'
     uses: ./.github/workflows/track-build-teable.yaml
     with:
+      source_sha: ${{ needs.prepare-release.outputs.source_sha }}
       action: create
       edition: cloud
       status: Building
@@ -967,6 +969,7 @@ jobs:
     if: always() && needs.prepare-release.outputs.mode == 'release' && needs.track-start-ee.result == 'success'
     uses: ./.github/workflows/track-build-teable.yaml
     with:
+      source_sha: ${{ needs.prepare-release.outputs.source_sha }}
       action: update
       edition: ee
       record_id: ${{ needs.track-start-ee.outputs.record_id }}
@@ -984,6 +987,7 @@ jobs:
     if: always() && needs.prepare-release.outputs.mode == 'release' && needs.track-start-cloud.result == 'success'
     uses: ./.github/workflows/track-build-teable.yaml
     with:
+      source_sha: ${{ needs.prepare-release.outputs.source_sha }}
       action: update
       edition: cloud
       record_id: ${{ needs.track-start-cloud.outputs.record_id }}

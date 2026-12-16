@@ -7,6 +7,10 @@ on:
         description: 'Action to perform: create or update'
         required: true
         type: string
+      source_sha:
+        description: 'Resolved commit used to build the release images'
+        required: true
+        type: string
       edition:
         description: 'Edition: cloud or ee'
         required: true
@@ -62,6 +66,7 @@ jobs:
 
       # Read-only teable-ee token from the remote-CI app, revoked when the job ends.
       - name: Mint a teable-ee read token
+        if: inputs.action == 'create'
         id: ee_token
         uses: actions/create-github-app-token@v3
         with:
@@ -72,10 +77,13 @@ jobs:
           permission-contents: read
 
       - name: Checkout private repository
+        if: inputs.action == 'create'
         uses: actions/checkout@v4
         with:
           repository: teableio/teable-ee
           token: ${{ steps.ee_token.outputs.token }}
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
 
       - name: Check out the tracking client
         uses: actions/checkout@v4
@@ -87,10 +95,13 @@ jobs:
         id: create_record
         if: inputs.action == 'create'
         env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
           TAG: ${{ inputs.release_id }}
           EDITION: ${{ inputs.edition }}
         run: |
           set -euo pipefail
+          # A newer push can advance the default branch while the jobs are queued.
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || exit 1
           export COMMIT_MESSAGE="$(git log -1 --pretty=format:'%B')"
           export COMMIT="$(git rev-parse HEAD)"
           export AUTHOR="$(git log -1 --pretty=format:'%an')"
