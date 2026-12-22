@@ -466,7 +466,7 @@ jobs:
             echo "skipped=true" >> "$GITHUB_OUTPUT"
           fi
 
-  notify:
+  record:
     permissions:
       contents: read
       id-token: write
@@ -491,6 +491,79 @@ jobs:
           DEPLOY_RESULT: ${{ (needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true') && 'Deployed' || 'Failed' }}
         run: python3 .github/scripts/pm-release.py staging
 
+  check-delivery:
+    name: Verify PR coverage for this staging release
+    needs: [deploy-eks, record]
+    # Trigger only after the tracked build has actually been deployed and
+    # acknowledged. The notice waits for this check, because it also finds the
+    # PRs whose own build was cancelled by a later merge.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+          inputs.release_record_id != '' && needs.record.outputs.recorded == 'true' &&
+          needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    # A slow or failed check has a red run of its own and is retried hourly.
+    # It must not hold back the notice or fail the deployment.
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - name: Check the latest acknowledged deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: check-delivery.yaml
+        run: |
+          set -euo pipefail
+          since="$(date -u -d '5 seconds ago' +%Y-%m-%dT%H:%M:%SZ)"
+          gh workflow run "$WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref main
+          run_id=""
+          for _ in $(seq 1 30); do
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" \
+              --event workflow_dispatch --created ">=$since" --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')"
+            [ -n "$run_id" ] && break
+            sleep 2
+          done
+          if [ -z "$run_id" ]; then
+            echo "::warning::The coverage check did not start within 60s"
+            exit 1
+          fi
+          while :; do
+            outcome="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+              --jq '.status + "/" + (.conclusion // "")')"
+            case "$outcome" in
+              completed/success) echo "Coverage check $run_id finished"; exit 0 ;;
+              completed/*) echo "::warning::Coverage check $run_id: $outcome"; exit 1 ;;
+            esac
+            sleep 5
+          done
+
+  notify:
+    permissions:
+      contents: read
+      id-token: write
+    name: Notify Feishu
+    needs: [prepare, deploy-eks, record, check-delivery]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The same receipt again: it changes nothing, and answers with the PRs
+      # and issues the check has linked to this build in the meantime.
+      - name: Read the PRs and issues of this deployment
+        id: receipt
+        if: inputs.release_record_id != ''
+        env:
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          RECORD_ID: ${{ inputs.release_record_id }}
+          DEPLOY_RESULT: ${{ (needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true') && 'Deployed' || 'Failed' }}
+        run: python3 .github/scripts/pm-release.py staging
+
       - name: Send Feishu staging deploy notification
         env:
           IMAGE_TAG: ${{ inputs.image_tag }}
@@ -503,21 +576,3 @@ jobs:
           EKS_SUPERSEDED: ${{ needs.deploy-eks.outputs.skipped == 'true' && 'true' || 'false' }}
           FEISHU_WEBHOOK_URL: ${{ secrets.LARK_BOT_URL }}
         run: python3 .github/scripts/pm_staging_notice.py
-
-  check-delivery:
-    name: Verify PR coverage for this staging release
-    needs: [deploy-eks, notify]
-    # Trigger only after the tracked build has actually been deployed and
-    # acknowledged. The bot's availability is independent of this check.
-    if: >-
-      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
-          inputs.release_record_id != '' && needs.notify.outputs.recorded == 'true' &&
-          needs.deploy-eks.result == 'success' && needs.deploy-eks.outputs.skipped != 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Check the latest acknowledged deployment
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run check-delivery.yaml --repo "$GITHUB_REPOSITORY" --ref main

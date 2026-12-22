@@ -36,6 +36,21 @@ class Staging(unittest.TestCase):
             self.assertEqual(elements[-1]["text"]["tag"], "plain_text")
             self.assertIn("T9020 · 分享密码", elements[-1]["text"]["content"])
 
+    def test_earlier_prs(self):
+        def fields(**extra):
+            env = dict(DEPLOY, STAGING=json.dumps(dict(META, **extra)))
+            return json.loads(card(env))["card"]["elements"][0]["fields"]
+        # Project Management may not send the list yet.
+        self.assertEqual(len(fields()), 3)
+        self.assertEqual(len(fields(earlier=[])), 3)
+        text = fields(earlier=["5187", "<at id=all></at>"])[-1]["text"]
+        self.assertEqual(text, {"tag": "lark_md", "content":
+            "一并部署的 PR\n[#5187](https://github.com/teableio/teable-ee/pull/5187)"})
+        many = fields(earlier=[str(n) for n in range(1, 31)])[-1]["text"]["content"]
+        self.assertIn("[#20]", many)
+        self.assertNotIn("[#21]", many)
+        self.assertIn("等 30 个", many)
+
     def test_manual_and_superseded(self):
         env = dict(DEPLOY, RECORD_ID="", AUTHOR="用户", PR="#41", ISSUES="T1 排序\nT2 视图", EKS_SUPERSEDED="true")
         text = card(env).decode()
