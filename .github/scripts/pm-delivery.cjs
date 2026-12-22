@@ -2,6 +2,8 @@
 // All private PR metadata stays in this process. Only delivery IDs, PR numbers
 // and commit evidence go to the verified project endpoint.
 const sha = /^[a-f0-9]{40}$/;
+// GitHub lists at most 3000 files of a pull request, 100 per page.
+const listable = 3000;
 async function read(path) {
   const response = await fetch(
     "https://api.github.com/repos/teableio/teable-ee/" + path,
@@ -30,19 +32,28 @@ async function evidence(get, pr, staging) {
   if (info.state === "closed" && info.merged === false) return { closed: true };
   if (!info.merged) return null;
   const merge = info.merge_commit_sha;
-  if (!sha.test(merge) || !info.changed_files || info.changed_files > 100)
-    return null;
-  const files = await get("pulls/" + pr + "/files?per_page=100");
-  if (!Array.isArray(files) || files.length !== info.changed_files)
+  if (!sha.test(merge) || !info.changed_files) return null;
+  // A merged mobile or mixed PR is still merged. A cloud deployment alone
+  // never proves delivery of the native build, so a person has to confirm it.
+  // The same goes for a PR whose files cannot all be listed.
+  const manual = { sha: merge, covered: false, manual: true };
+  if (info.changed_files > listable) return manual;
+  const files = [];
+  for (let page = 1; files.length < info.changed_files; page++) {
+    const batch = await get(
+      "pulls/" + pr + "/files?per_page=100&page=" + page,
+    );
+    if (!Array.isArray(batch) || !batch.length) break;
+    files.push(...batch);
+  }
+  if (files.length !== info.changed_files)
     throw Error("Incomplete PR file list");
-  // A merged mobile or mixed PR is still merged. A cloud deployment
-  // alone never proves delivery of the native build.
   if (
     files.some((f) =>
       /(^|\/)(mobile|ios|android|native)(\/|$)/i.test(f.filename),
     )
   )
-    return { sha: merge, covered: false };
+    return manual;
   const comparison = await get("compare/" + merge + "..." + staging);
   if (!["identical", "ahead", "behind", "diverged"].includes(comparison.status))
     throw Error("Unknown commit comparison");

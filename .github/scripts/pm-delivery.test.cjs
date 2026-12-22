@@ -42,16 +42,50 @@ test("mobile and mixed PRs retain merge evidence without claiming native deliver
       "5090",
       merge,
     );
-    assert.deepEqual(result, { sha: merge, covered: false });
+    assert.deepEqual(result, { sha: merge, covered: false, manual: true });
   }
 });
-test("closed, large, testing and open PRs never cause acceptance", async () => {
+test("reads every page of a large PR before comparing it", async () => {
+  const web = Array.from({ length: 325 }, (_, i) => ({
+    filename: "src/" + i + ".ts",
+  }));
+  const native = [...web.slice(1), { filename: "enterprise/mobile/a.ts" }];
+  const paths = [];
+  const api = (files, count = files.length) => async (path) => {
+    paths.push(path);
+    if (path === "pulls/5142") return { ...pull, changed_files: count };
+    if (path.startsWith("compare/")) return { status: "ahead" };
+    const page = Number(path.match(/&page=(\d+)$/)[1]);
+    return files.slice((page - 1) * 100, page * 100);
+  };
+  assert.deepEqual(await evidence(api(web), "5142", head), {
+    sha: merge,
+    covered: true,
+  });
+  assert.equal(paths.filter((p) => p.includes("/files?")).length, 4);
+  // Mobile code on the last page still counts.
+  assert.deepEqual(await evidence(api(native), "5142", head), {
+    sha: merge,
+    covered: false,
+    manual: true,
+  });
+  // A short list proves nothing, and one GitHub cannot list needs a person.
+  await assert.rejects(evidence(api(web, 326), "5142", head), /Incomplete/);
+  paths.length = 0;
+  assert.deepEqual(await evidence(api(web, 3001), "5142", head), {
+    sha: merge,
+    covered: false,
+    manual: true,
+  });
+  assert.deepEqual(paths, ["pulls/5142"]);
+});
+test("closed, testing and open PRs never cause acceptance", async () => {
   assert.deepEqual(
     await evidence(replies([{ ...pull, merged: false }]), "11", head),
     { closed: true },
   );
   for (const cases of [
-    [{ ...pull, changed_files: 101 }],
+    [{ ...pull, changed_files: 0 }],
     [{ ...pull, head: { ref: "testing-cn" } }],
     [{ ...pull, state: "open", merged: false }],
   ]) {

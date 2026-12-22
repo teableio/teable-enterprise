@@ -13,10 +13,24 @@ def clean(value, size=220):
     return " ".join(value.split())[:size]
 
 
+def pull(value):
+    """Link a PR number or URL. Anything else stays text."""
+    text = clean(value, 96)
+    number = re.fullmatch(r"(?:https://github\.com/teableio/teable-ee/pull/|#)?([1-9]\d*)", text)
+    if not number:
+        return text, False
+    n = number[1]
+    return f"[#{n}](https://github.com/teableio/teable-ee/pull/{n})", True
+
+
 def card(env):
+    earlier = []
     if env.get("RECORD_ID"):
         meta = json.loads(env["STAGING"])
         author, pr = meta["author"], meta["pr"]
+        # Other PRs this build is the first to ship, mostly because their own
+        # build was cancelled by the next merge.
+        earlier = [link for link, known in map(pull, meta.get("earlier", [])) if known]
         issues = [f'{item["code"]} · {clean(item["title"])}' for item in meta["issues"]]
     else:
         # Manual deployments can still supply explicit metadata.
@@ -28,15 +42,18 @@ def card(env):
     title = "🚀 Staging 部署成功" if success else "❌ Staging 部署失败"
     if superseded:
         title = "Staging 已被更新的版本取代，未安装"
-    pr = clean(pr, 96)
-    number = re.fullmatch(r"(?:https://github\.com/teableio/teable-ee/pull/|#)?([1-9]\d*)", pr)
-    if number:
-        n = number[1]
-        pr = f"[#{n}](https://github.com/teableio/teable-ee/pull/{n})"
+    pr, linked = pull(pr)
 
     def field(label, text, linked=False):
         return {"is_short": True, "text": {
             "tag": "lark_md" if linked else "plain_text", "content": f"{label}\n{text}"}}
+
+    more = []
+    if earlier:
+        text = " ".join(earlier[:20])
+        if len(earlier) > 20:
+            text += f" 等 {len(earlier)} 个"
+        more = [field("一并部署的 PR", text, True)]
 
     def encode(count):
         lines = ["• " + t for t in issues[:count]]
@@ -48,7 +65,7 @@ def card(env):
                        "title": {"tag": "plain_text", "content": f"{title} {tag}"}},
             "elements": [
                 {"tag": "div", "fields": [field("Tag", tag), field("Author", clean(author, 120) or "未知"),
-                                           field("PR", pr or "无", bool(number))]},
+                                           field("PR", pr or "无", linked), *more]},
                 {"tag": "hr"},
                 # Titles are user input. Never interpret them as Markdown, links or mentions.
                 {"tag": "div", "text": {"tag": "plain_text", "content": "📋 关联 Issue\n" + text}},
