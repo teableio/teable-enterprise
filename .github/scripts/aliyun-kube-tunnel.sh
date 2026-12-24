@@ -5,7 +5,8 @@
 #
 # 1. fetch the cluster's private-endpoint kubeconfig;
 # 2. start a Cloud Assistant Session Manager port forward (bastion -> API server) in the background;
-#    it keeps running for the rest of the job;
+#    it keeps running for the rest of the job, but its connection can die while the process stays
+#    up. Call the script again with the same arguments to replace the tunnel;
 # 3. point the kubeconfig at the local port (the certificate is checked against "kubernetes").
 #
 # Credentials: ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET / _SECURITY_TOKEN from aliyun-oidc-login.sh.
@@ -20,6 +21,19 @@ out="${4:?}"
 port="${5:-16644}"
 : "${ALIBABA_CLOUD_ACCESS_KEY_ID:?}" "${ALIBABA_CLOUD_ACCESS_KEY_SECRET:?}" "${ALIBABA_CLOUD_SECURITY_TOKEN:?}"
 
+# Stop the tunnel of an earlier call: it holds the local port.
+pidfile="${out}.tunnel.pid"
+if [ -f "${pidfile}" ]; then
+  old="$(cat "${pidfile}")"
+  kill "${old}" 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    kill -0 "${old}" 2>/dev/null || break
+    sleep 1
+  done
+  kill -9 "${old}" 2>/dev/null || true
+  rm -f "${pidfile}"
+fi
+
 # Credentials go into a private aliyun CLI config file shared by both tools, never onto a command
 # line (process arguments are visible to anyone on the runner).
 cfg="${out}.aliyun.json"
@@ -32,8 +46,11 @@ auth=(--profile sts --config-path "${cfg}")
 
 # The download URL carries no version, so pin the checksum: an upstream change fails here loudly.
 cli="${RUNNER_TEMP:-/tmp}/ali-instance-cli"
-curl -fsSL -o "${cli}" https://aliyun-client-assist.oss-accelerate.aliyuncs.com/session-manager/linux/ali-instance-cli
-echo "b3fda8ee05f6dbd8fc6016e873e92c932212e5b8f6cd6c30fe51b23f6c179521  ${cli}" | sha256sum -c -
+checksum="b3fda8ee05f6dbd8fc6016e873e92c932212e5b8f6cd6c30fe51b23f6c179521  ${cli}"
+if ! sha256sum -c --status <<<"${checksum}" 2>/dev/null; then
+  curl -fsSL -o "${cli}" https://aliyun-client-assist.oss-accelerate.aliyuncs.com/session-manager/linux/ali-instance-cli
+  sha256sum -c - <<<"${checksum}"
+fi
 chmod +x "${cli}"
 
 # Ask for a short-lived certificate: without TemporaryDurationMinutes ACK returns the identity's
@@ -48,12 +65,13 @@ endpoint="${endpoint#https://}"
 test -n "${endpoint}"
 
 log="${out}.tunnel.log"
+: > "${log}" # the wait below must not match the line of an earlier tunnel
 nohup "${cli}" portforward -i "${bastion}" -r "${endpoint}" -l "${port}" --region "${region}" "${auth[@]}" \
   > "${log}" 2>&1 &
-echo $! > "${out}.tunnel.pid"
+echo $! > "${pidfile}"
 for _ in $(seq 1 30); do
   grep -q "Waiting for connections" "${log}" && break
-  if ! kill -0 "$(cat "${out}.tunnel.pid")" 2>/dev/null; then cat "${log}" >&2; exit 1; fi
+  if ! kill -0 "$(cat "${pidfile}")" 2>/dev/null; then cat "${log}" >&2; exit 1; fi
   sleep 1
 done
 grep -q "Waiting for connections" "${log}" || { cat "${log}" >&2; exit 1; }

@@ -721,29 +721,48 @@ jobs:
           CDN_ORIGIN: https://sss.teable.cn
         run: |
           set -euo pipefail
-          k() { kubectl -n "${ACK_CN_APP_NAMESPACE}" "$@"; }
-          selector=$(k get deployment teable-cloud -o json \
-            | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')
-          pods=$(k get pods -l "$selector" -o json \
-            | jq -r '.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name')
-          [ -n "$pods" ] || { echo "::error::no running teable-cloud pods to check"; exit 1; }
-          bad=0
-          for pod in $pods; do
-            prefix=""
-            # exec goes through the bastion tunnel, which drops the odd connection.
-            for _ in 1 2 3; do
-              if prefix=$(k exec "$pod" -c teable-cloud -- printenv NEXT_BUILD_ENV_ASSET_PREFIX); then break; fi
-              prefix=""
-              sleep 3
+          # The time limit keeps a hung tunnel from holding the step.
+          k() { timeout 60 kubectl -n "${ACK_CN_APP_NAMESPACE}" "$@"; }
+
+          # Returns 0 when every pod is patched, 1 when one is not, 2 when the
+          # cluster did not answer (or a listed pod was scaled down meanwhile).
+          check_pods() {
+            local selector pods pod prefix bad=0
+            selector=$(k get deployment teable-cloud -o json \
+              | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")') || return 2
+            pods=$(k get pods -l "$selector" -o json \
+              | jq -r '.items[] | select(.metadata.deletionTimestamp == null and .status.phase == "Running") | .metadata.name') || return 2
+            [ -n "$pods" ] || { echo "::error::no running teable-cloud pods to check"; return 1; }
+            for pod in $pods; do
+              # Not printenv: it fails on an unset variable, which looks the same
+              # as a failed connection.
+              prefix=$(k exec "$pod" -c teable-cloud -- sh -c 'echo "${NEXT_BUILD_ENV_ASSET_PREFIX:-}"') || return 2
+              if [ "$prefix" = "$CDN_ORIGIN" ]; then
+                echo "✅ ${pod}: ${prefix}"
+              else
+                echo "::error::${pod} runs an image without the CDN patch (NEXT_BUILD_ENV_ASSET_PREFIX='${prefix}')"
+                bad=1
+              fi
             done
-            if [ "$prefix" = "$CDN_ORIGIN" ]; then
-              echo "✅ ${pod}: ${prefix}"
-            else
-              echo "::error::${pod} runs an image without the CDN patch (NEXT_BUILD_ENV_ASSET_PREFIX='${prefix}')"
-              bad=1
+            return "$bad"
+          }
+
+          # The tunnel dates from before the rollout. It can be dead by now, with
+          # every connection reset, and retries over it do not help. So each
+          # attempt opens a new one.
+          for attempt in 1 2 3; do
+            result=2
+            if bash .github/scripts/aliyun-kube-tunnel.sh "${ACK_CN_APP_CLUSTER_ID}" "${ACK_CN_APP_BASTION}" \
+              "${ACK_CN_APP_REGION}" "${KUBECONFIG}"; then
+              result=0
+              check_pods || result=$?
             fi
+            [ "$result" -eq 2 ] || exit "$result"
+            echo "could not check the pods through the tunnel (attempt ${attempt} of 3)"
+            sleep 5
           done
-          exit "$bad"
+          echo "::error::the rollout finished, but the teable-cloud pods could not be checked for the CDN patch"
+          exit 1
 
   notify:
     permissions:
