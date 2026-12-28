@@ -4,7 +4,9 @@ import hashlib
 import json
 import os
 import sys
-from urllib.error import HTTPError
+import time
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -72,9 +74,26 @@ def send(action):
     return result
 
 
+def deliver(action):
+    # The same run can acknowledge these two events again after a lost response.
+    if action not in ("launch", "finalize"):
+        return send(action)
+    try:
+        return send(action)
+    except HTTPError as exc:
+        if exc.code not in (408, 429, 500, 502, 503, 504):
+            raise
+        exc.close()
+    except (URLError, TimeoutError, ConnectionError, IncompleteRead):
+        pass
+    print(f"::warning::Temporary {action} receipt failure. Retrying only the receipt.")
+    time.sleep(5)
+    return send(action)
+
+
 if __name__ == "__main__":
     try:
-        send(sys.argv[1])
+        deliver(sys.argv[1])
     except HTTPError as exc:
         host = urlparse(exc.url).hostname
         kind = exc.headers.get_content_type()
