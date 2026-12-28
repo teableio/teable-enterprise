@@ -782,12 +782,7 @@ jobs:
         env:
           REGION: teable.cn
           IMAGE_TAG: ${{ inputs.image_tag }}
-          TRIGGER: ${{ inputs.trigger || github.actor }}
-          RELEASE_CREATED_TIME: ${{ inputs.release_created_time }}
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
-          RELATED_RELEASE_RECORD_IDS: ${{ inputs.related_release_record_ids }}
-          REFINED_CHANGELOG: ${{ inputs.refined_changelog }}
-          REFINED_CHANGELOG_ZH: ${{ inputs.refined_changelog_zh }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
         run: python3 .github/scripts/pm-release.py launch
 
@@ -795,7 +790,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    name: Finalize Release publishing progress
+    name: Finalize teable.cn release
     needs: notify
     if: >-
       inputs.record_launch != false &&
@@ -814,7 +809,6 @@ jobs:
       - name: Record teable.cn completion
         env:
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
-          RELATED_RELEASE_RECORD_IDS: ${{ inputs.related_release_record_ids }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
         run: python3 .github/scripts/pm-release.py finalize
@@ -823,7 +817,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    name: Report teable.cn deploy failure
+    name: Report teable.cn release issue
     needs: [validate-publish-lock, stamp-ghcr, ensure-aliyun, patch-cdn, deploy, notify, finalize-release]
     if: >-
       always() &&
@@ -848,30 +842,30 @@ jobs:
       group: finalize-teable-release-${{ inputs.release_record_id || github.run_id }}
     steps:
       - name: Checkout code
-        if: inputs.release_record_id != '' && inputs.publish_lock_id != ''
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      - name: Settle teable.cn publishing target
-        if: inputs.release_record_id != '' && inputs.publish_lock_id != ''
+      # A failed receipt must not close a successfully deployed target.
+      # Re-running only the failed record job reuses the original run and lock.
+      - name: Mark an unsuccessful rollout or prerequisite as failed
+        id: settle
+        if: >-
+          inputs.release_record_id != '' && inputs.publish_lock_id != '' &&
+          needs.deploy.result != 'success'
         env:
           RELEASE_RECORD_ID: ${{ inputs.release_record_id }}
-          RELATED_RELEASE_RECORD_IDS: ${{ inputs.related_release_record_ids }}
           PUBLISH_LOCK_ID: ${{ inputs.publish_lock_id }}
           TARGET: cn
-          TARGET_RESULT: ${{ needs.notify.result == 'success' && 'success' || 'failure' }}
-          FAILURE_MESSAGE: teable.cn publishing workflow failed
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          if [ "$TARGET_RESULT" = "success" ]; then
-            python3 .github/scripts/pm-release.py finalize
-          else
-            python3 .github/scripts/pm-release.py failed
-          fi
+        run: python3 .github/scripts/pm-release.py failed
 
-      - name: Send Feishu failure notification
+      - name: Report the failed stage to Feishu
         if: always()
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.LARK_BOT_URL }}
+          REGION: teable.cn
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          SETTLE_RESULT: ${{ steps.settle.outcome }}
           PREFLIGHT_RESULT: ${{ needs.validate-publish-lock.result }}
           # Stamping on ghcr is part of preparing the Aliyun images; when it
           # failed, ensure-aliyun only shows "skipped".
@@ -880,35 +874,4 @@ jobs:
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           LAUNCH_RESULT: ${{ needs.notify.result }}
           FINALIZE_RESULT: ${{ needs.finalize-release.result }}
-        run: |
-          set -euo pipefail
-          if [ -z "$FEISHU_WEBHOOK_URL" ]; then
-            echo "::error::LARK_BOT_URL is not configured"
-            exit 1
-          fi
-
-          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          card_payload=$(jq -n \
-            --arg title "teable.cn（ACK）发布失败 ${{ inputs.image_tag }}" \
-            --arg preflight "$PREFLIGHT_RESULT" \
-            --arg ensure "$ENSURE_RESULT" \
-            --arg patch "$PATCH_RESULT" \
-            --arg deploy "$DEPLOY_RESULT" \
-            --arg launch "$LAUNCH_RESULT" \
-            --arg finalize "$FINALIZE_RESULT" \
-            --arg url "$run_url" \
-            '{
-              "msg_type": "interactive",
-              "card": {
-                "header": {
-                  "title": {"tag": "plain_text", "content": $title},
-                  "template": "red"
-                },
-                "elements": [
-                  {"tag": "div", "text": {"tag": "lark_md", "content": ("**发布锁预检**: " + $preflight + "\n**Aliyun 镜像准备**: " + $ensure + "\n**CDN patch**: " + $patch + "\n**ACK 部署**: " + $deploy + "\n**Launch 记录**: " + $launch + "\n**Release 收敛**: " + $finalize + "\n已回写失败目标；重试必须从 Release Publisher 重新获取全局锁。\n[查看 Actions](" + $url + ")")}}
-                ]
-              }
-            }')
-          curl -fsS -X POST "$FEISHU_WEBHOOK_URL" \
-            -H 'Content-Type: application/json' \
-            -d "$card_payload" >/dev/null
+        run: python3 .github/scripts/pm_release_failure.py
