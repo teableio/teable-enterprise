@@ -46,7 +46,7 @@ auth=(--profile sts --config-path "${cfg}")
 
 # The download URL carries no version, so pin the checksum: an upstream change fails here loudly.
 cli="${RUNNER_TEMP:-/tmp}/ali-instance-cli"
-checksum="b3fda8ee05f6dbd8fc6016e873e92c932212e5b8f6cd6c30fe51b23f6c179521  ${cli}"
+checksum="3454b9e4f44c73eb037e7f3d85386c7f6aaaa26dd5488d075adc11f257954ffd  ${cli}"
 if ! sha256sum -c --status <<<"${checksum}" 2>/dev/null; then
   curl -fsSL -o "${cli}" https://aliyun-client-assist.oss-accelerate.aliyuncs.com/session-manager/linux/ali-instance-cli
   sha256sum -c - <<<"${checksum}"
