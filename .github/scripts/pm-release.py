@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from http.client import IncompleteRead
@@ -33,6 +34,14 @@ FIELDS = {
 }
 
 
+def build_id(value):
+    """The receipt's build ID, an opaque key such as "cloud/release.<date>.<number>"."""
+    # It becomes a step output, so it has to stay on one line.
+    if type(value) not in (int, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", str(value)):
+        raise ValueError("Missing build ID")
+    return str(value)
+
+
 def payload(action, env):
     fields = {field: env.get(field, "") for field in FIELDS[action]}
     return json.dumps(dict(event=action, **fields), ensure_ascii=False, separators=(",", ":")).encode()
@@ -58,9 +67,7 @@ def send(action):
     if result.get("protocol") != PROTOCOL or result.get("event") != action:
         raise RuntimeError("This endpoint did not acknowledge the event")
     if action in ("build", "built"):
-        record = str(result["id"])
-        if not record.isdecimal() or int(record) < 1:
-            raise ValueError("Missing build ID")
+        record = build_id(result.get("id"))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             print("record_id=" + record, file=out)
     if action == "staging":

@@ -14,20 +14,49 @@ DEPLOY = dict(IMAGE_TAG=TAG, RECORD_ID="7220", DEPLOY_SUCCESS="true", AUTHOR="te
 META = dict(author="Chambers", pr="5099", issues=[dict(code="T9020", title="分享密码\nother=value <at id=all></at>")])
 
 
+BUILD_ID = "cloud/" + TAG
+
+
+def outputs(event, env=DEPLOY, **receipt):
+    """Send one event against a stubbed receipt and return the step outputs it wrote."""
+    send = runpy.run_path(str(Path(__file__).with_name("pm-release.py")))["send"]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, "outputs")
+        path.touch()
+        env = dict(env, GITHUB_OUTPUT=str(path), ACTIONS_ID_TOKEN_REQUEST_URL="https://identity.example",
+                   ACTIONS_ID_TOKEN_REQUEST_TOKEN="dummy", DEPLOY_RESULT="Deployed")
+        response = io.BytesIO(json.dumps(dict(protocol="pm-release-v1", event=event, **receipt)).encode())
+        response.url = send.__globals__["ENDPOINT"]
+        with patch.dict(os.environ, env), patch.dict(send.__globals__, {
+                "urlopen": unittest.mock.Mock(side_effect=[io.BytesIO(b'{"value":"stub"}'), response])}):
+            send(event)
+        return path.read_text().splitlines()
+
+
+class BuildId(unittest.TestCase):
+    def test_id_reaches_the_later_jobs_unchanged(self):
+        for event in ("build", "built"):
+            for value in (BUILD_ID, "ee/" + TAG, 7220):
+                with self.subTest(event=event, value=value):
+                    self.assertEqual(outputs(event, id=value), [f"record_id={value}"])
+
+    def test_missing_or_unsafe_id_stops_the_job(self):
+        for receipt in ({}, *(dict(id=value) for value in (
+                None, True, "", " ", {}, [], BUILD_ID + "\n", BUILD_ID + "\nstaging={}", "/" + TAG, "a" * 201))):
+            with self.subTest(receipt=receipt), self.assertRaisesRegex(ValueError, "Missing build ID"):
+                outputs("build", **receipt)
+
+    def test_staging_needs_the_same_build(self):
+        env = dict(DEPLOY, RECORD_ID=BUILD_ID)
+        self.assertEqual(len(outputs("staging", env, id=BUILD_ID, staging=META)), 1)
+        with self.assertRaisesRegex(ValueError, "acknowledged build"):
+            outputs("staging", env, id="ee/" + TAG, staging=META)
+
+
 class Staging(unittest.TestCase):
     def test_pipeline(self):
-        send = runpy.run_path(str(Path(__file__).with_name("pm-release.py")))["send"]
-        receipt = dict(protocol="pm-release-v1", event="staging", id=7220, staging=META)
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp, "outputs")
-            env = dict(DEPLOY, GITHUB_OUTPUT=str(path), ACTIONS_ID_TOKEN_REQUEST_URL="https://identity.example",
-                       ACTIONS_ID_TOKEN_REQUEST_TOKEN="dummy", DEPLOY_RESULT="Deployed")
-            response = io.BytesIO(json.dumps(receipt).encode())
-            response.url = send.__globals__["ENDPOINT"]
-            with patch.dict(os.environ, env), patch.dict(send.__globals__, {
-                    "urlopen": unittest.mock.Mock(side_effect=[io.BytesIO(b'{"value":"stub"}'), response])}):
-                send("staging")
-            output, = path.read_text().splitlines()
+        for value in (7220, BUILD_ID):
+            output, = outputs("staging", dict(DEPLOY, RECORD_ID=str(value)), id=value, staging=META)
             name, value = output.split("=", 1)
             self.assertEqual(name, "staging")
             elements = json.loads(card(dict(DEPLOY, STAGING=value)))["card"]["elements"]
